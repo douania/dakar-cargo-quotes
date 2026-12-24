@@ -1967,10 +1967,14 @@ Réponds en JSON:
 
     // ============ FETCH LEARNED TARIFFS WITH CONTEXTUAL MATCHING ============
     // Build contextual query based on AI extracted data
+    // Seules les saisies manuelles : `is_validated` ne prouve pas une validation
+    // humaine (l'IA a longtemps validé d'office ses propres extractions), et
+    // l'historique Mali (`expert_quotation`) n'est plus une source de prix.
     const tariffQuery = supabase
       .from('learned_knowledge')
       .select('*')
       .eq('is_validated', true)
+      .in('source_type', ['manual'])
       .in('category', ['tarif', 'tariff', 'rate', 'frais', 'honoraires']);
     
     // Apply contextual filters based on extracted data

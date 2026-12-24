@@ -91,7 +91,7 @@ Deno.test("recipe discarded attachment payload cannot leak or trigger links guar
 });
 
 type Row = Record<string, unknown>;
-interface Options { draftAckId?: unknown; emailBody?: string | null; destination?: string; extractionFault?: "http" | "network"; finalFault?: "http" | "network" | "parse"; engineFault?: boolean; draftRejectCode?: string; draftMalformedAck?: boolean; request?: Record<string, unknown>; policyText?: string | null; token?: string; cases?: Row[] | null; caseError?: boolean; attachments?: Row[] | null; attachmentCount?: number | null; attachmentError?: boolean; attachmentOutput?: boolean; linkOutput?: boolean; changePolicy?: boolean; historical?: boolean; draftAckLost?: boolean; fileAckLost?: boolean; attachmentUpdateAckLost?: boolean; revokeAtEngine?: boolean; handler?: typeof generate; now?: number; ledgerPolicyText?: string | null; ledgerReady?: string | null; blockedEmails?: string | null; ledgerRpc?: (name: string, args: Record<string, unknown>) => Promise<{data:unknown;error:unknown}> }
+interface Options { draftAckId?: unknown; emailBody?: string | null; destination?: string; extractionFault?: "http" | "network"; finalFault?: "http" | "network" | "parse"; engineFault?: boolean; draftRejectCode?: string; draftMalformedAck?: boolean; request?: Record<string, unknown>; policyText?: string | null; token?: string; cases?: Row[] | null; caseError?: boolean; attachments?: Row[] | null; attachmentCount?: number | null; attachmentError?: boolean; attachmentOutput?: boolean; linkOutput?: boolean; changePolicy?: boolean; historical?: boolean; knowledge?: Row[]; draftAckLost?: boolean; fileAckLost?: boolean; attachmentUpdateAckLost?: boolean; revokeAtEngine?: boolean; handler?: typeof generate; now?: number; ledgerPolicyText?: string | null; ledgerReady?: string | null; blockedEmails?: string | null; ledgerRpc?: (name: string, args: Record<string, unknown>) => Promise<{data:unknown;error:unknown}> }
 export async function runRecipeFixture(options: Options = {}) {
   const originalFetch = globalThis.fetch, NativeDate = Date;
   let clock = options.now ?? NOW;
@@ -102,6 +102,7 @@ export async function runRecipeFixture(options: Options = {}) {
   const drafts: Row[] = [{ id: "old-draft", original_email_id: EMAIL, body_text: "Preserve old draft exactly" }], originalDraft = JSON.stringify(drafts[0]);
   const attachments = options.attachments === undefined ? [{ ...attachment, filename: "synthetic.png", content_type: "image/png", size: 2, storage_path: "synthetic/input.png", extracted_text: "logo", extracted_data: { type: "logo" } }] : options.attachments;
   const requests: string[] = [], authTokens: string[] = [], engineTokens: string[] = [];
+  const finalPrompts: string[] = [];
   let extraction = 0, finalAi = 0, generatedFiles = 0, storage = 0, attachmentUpdates = 0, usageUpdates = 0, runtimeEvents = 0;
   const json = (value: unknown, status = 200, headers?: Record<string, string>) => Response.json(value, { status, headers });
   globalThis.fetch = async (input, init) => {
@@ -116,7 +117,7 @@ export async function runRecipeFixture(options: Options = {}) {
         if (options.changePolicy) { clock += 7200000; Deno.env.delete(RECIPE_POLICY_ENV); }
         return json({ choices: [{ message: { tool_calls: [{ function: { name: "extract_quotation_data", arguments: JSON.stringify({ detected_language: "FR", request_type: "QUOTATION_REQUEST", can_quote_now: true, transport_mode: "maritime", destination: options.destination ?? "Dakar", origin: "Jebel Ali", incoterm: "DAP", cargo_description: "SYNTHETIC", containers: [{ type: "20GP", quantity: 1 }], weight_kg: 28000, value: 500000, currency: "XOF", services_requested: ["customs_clearance", "local_delivery"], missing_info: [], questions_to_ask: [], has_pi: false }) } }] } }] });
       }
-      finalAi++;
+      finalAi++; finalPrompts.push(JSON.stringify(content.messages));
       if(options.finalFault === "network") throw new TypeError("Synthetic provider transport lost");
       if(options.finalFault === "http") return json({error:"Synthetic provider refusal"},503);
       if(options.finalFault === "parse") return json({choices:[{message:{content:"NOT JSON"}}]});
@@ -152,7 +153,7 @@ export async function runRecipeFixture(options: Options = {}) {
       emails: [{ id: EMAIL, subject: "Synthetic request", body_text: options.emailBody === undefined ? "Synthetic body" : options.emailBody, from_address: "sender@example.invalid", sent_at: "2026-11-04T10:00:00Z", thread_ref: THREAD }],
       quote_cases: options.cases === undefined ? [{ id: CASE, thread_id: THREAD }] : options.cases,
       email_attachments: attachments, delivery_zones: fixtureZones, local_transport_rates: options.historical ? [] : fixtureRates,
-      learned_knowledge: options.historical ? [{ id: "synthetic-tariff", name: "transport", category: "tarif", is_validated: true, confidence: 1, created_at: "2026-11-04T10:00:00Z", usage_count: 3, data: { service: "transport", destination: "Dakar", cargo_type: "SYNTHETIC", transport_mode: "routier", montant: 1 } }] : [],
+      learned_knowledge: options.knowledge ?? (options.historical ? [{ id: "synthetic-tariff", name: "transport", category: "tarif", is_validated: true, confidence: 1, created_at: "2026-11-04T10:00:00Z", usage_count: 3, data: { service: "transport", destination: "Dakar", cargo_type: "SYNTHETIC", transport_mode: "routier", montant: 1 } }] : []),
     };
     let rows = tables[table] === undefined ? [] : tables[table];
     if (Array.isArray(rows)) for (const [key, value] of url.searchParams) {
@@ -167,7 +168,7 @@ export async function runRecipeFixture(options: Options = {}) {
     const requestBody = { ...body, zone_reply_contract: "optional_factor_v1", ...options.request };
     const response = await (options.handler ?? generate)(new Request("https://recipe-fixture.invalid/generate-response", { method: "POST", headers: { Authorization: `Bearer ${options.token ?? "synthetic-A"}`, "Content-Type": "application/json", "x-correlation-id": CASE }, body: JSON.stringify(requestBody) }));
     const output = await response.json(); assertEquals(JSON.stringify(drafts[0]), originalDraft);
-    return { status: response.status, output, drafts, requests, requestBody, authTokens, engineTokens, extraction, finalAi, generatedFiles, storage, attachmentUpdates, usageUpdates, runtimeEvents };
+    return { status: response.status, output, drafts, requests, requestBody, authTokens, engineTokens, extraction, finalAi, finalPrompts, generatedFiles, storage, attachmentUpdates, usageUpdates, runtimeEvents };
   } finally {
     globalThis.fetch = originalFetch; globalThis.Date = NativeDate;
     Object.keys(env).forEach((key, i) => previous[i] === undefined ? Deno.env.delete(key) : Deno.env.set(key, previous[i]!));
@@ -208,6 +209,26 @@ Deno.test("recipe real handlers still reject invalid identities and revoked work
 });
 Deno.test("recipe real handlers retain historical usage counter side effects", async () => {
   const r = await run({ historical: true }); assertEquals(r.status, 200, JSON.stringify(r.output)); assert(r.usageUpdates > 0, "Recipe is not an all-write dry run"); assertEquals(r.generatedFiles, 0);
+});
+const normalRequest = { policyText: null, request: { recipe_mode: undefined, recipe_email_id: undefined, emailId: EMAIL } };
+const learnedTariff = (source_type: string | null, montant: number, extra: Row = {}): Row => ({ id: `k-${source_type}-${montant}`, name: `Tarif ${source_type}`, description: `Livraison Dakar ${montant} FCFA`, category: "tarif", source_type, is_validated: true, confidence: 0.95, created_at: "2026-11-04T10:00:00Z", data: { service: "livraison", destination: "Dakar", montant, conditions: `Conditions ${montant}` }, ...extra });
+Deno.test("reply prompt never carries AI-learned or historical tariffs, even flagged validated", async () => {
+  const hidden = ["email", "email_thread", "expert_learning", "attachment", "pattern_analysis", "expert_quotation", "unknown_source", null];
+  const knowledge = hidden.flatMap((source, i) => ["tarif", "tariff", "rate", "frais", "honoraires"].map((category, j) => learnedTariff(source, 7310001 + i * 10 + j, { category })));
+  for (const options of [normalRequest, {}]) {
+    const r = await run({ ...options, knowledge }); assertEquals(r.status, 200, JSON.stringify(r.output)); assertEquals(r.finalPrompts.length, 1);
+    assert(!r.finalPrompts[0].includes("73100"), "Learned amount leaked into the reply prompt");
+    assert(!r.finalPrompts[0].includes("TARIFS PERTINENTS")); assert(!r.finalPrompts[0].includes("Autres tarifs disponibles"));
+  }
+});
+Deno.test("reply prompt keeps validated manual tariffs, matching or generic, and learned style templates", async () => {
+  const knowledge = [learnedTariff("manual", 7410001), learnedTariff("manual", 7410002, { name: "Autre", description: "Autre", data: { service: "autre", montant: 7410002 } }),
+    learnedTariff("manual", 7410003, { is_validated: false }), learnedTariff("email_thread", 7410004),
+    { id: "tpl", name: "Modèle synthétique", description: "Accusé de réception", category: "template", source_type: "email_thread", is_validated: true, data: { structure: "Bonjour puis questions" } }];
+  const r = await run({ ...normalRequest, knowledge }); assertEquals(r.status, 200, JSON.stringify(r.output)); const prompt = r.finalPrompts[0];
+  assert(prompt.includes("TARIFS PERTINENTS")); assert(prompt.includes("Montant: 7410001 FCFA")); assert(prompt.includes("Montant: 7410002 FCFA"));
+  assert(!prompt.includes("7410003")); assert(!prompt.includes("7410004"));
+  assert(prompt.includes("Modèle synthétique")); assert(prompt.includes("Bonjour puis questions"));
 });
 Deno.test("normal production with no policy retains full reply and attachment behavior", async () => {
   const r = await run({ policyText: null, request: { recipe_mode: undefined, recipe_email_id: undefined, emailId: EMAIL } }); assertEquals(r.status, 200); assertEquals(r.generatedFiles, 1); assertEquals(r.output.data.attachment_needed, true); assert(!("recipe_mode" in r.output.data));
