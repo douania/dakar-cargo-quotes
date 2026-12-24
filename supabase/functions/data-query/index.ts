@@ -11,6 +11,7 @@
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { requireUser } from "../_shared/auth.ts";
+import { searchTransportRate } from "../_shared/transport-rate-search.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -203,48 +204,15 @@ serve(async (req) => {
         
         if (!destination) {
           return new Response(
-            JSON.stringify({ success: true, rate: null, message: 'Destination requise' }),
+            JSON.stringify({ success: true, rate: null, found: false, reason: 'DESTINATION_MISSING', message: 'Destination requise' }),
             { headers: { ...corsHeaders, "Content-Type": "application/json" } }
           );
         }
         
-        let { data: rate, error } = await supabase
-          .from('local_transport_rates')
-          .select('*')
-          .eq('is_active', true)
-          .ilike('destination', destination)
-          .eq('container_type', containerType || '40DV')
-          .eq('cargo_category', cargoCategory || 'Dry')
-          .order('validity_start', { ascending: false })
-          .limit(1)
-          .maybeSingle();
-        
-        if (error) throw error;
-        
-        if (!rate) {
-          const { data: partialRate, error: partialError } = await supabase
-            .from('local_transport_rates')
-            .select('*')
-            .eq('is_active', true)
-            .ilike('destination', `%${destination}%`)
-            .eq('container_type', containerType || '40DV')
-            .order('validity_start', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-          
-          if (partialError) throw partialError;
-          rate = partialRate;
-        }
+        const result = await searchTransportRate(supabase, { destination, containerType, cargoCategory });
         
         return new Response(
-          JSON.stringify({ 
-            success: true, 
-            rate: rate,
-            found: !!rate,
-            message: rate 
-              ? `Tarif trouvé: ${rate.destination} ${rate.container_type} = ${rate.rate_amount} ${rate.rate_currency}` 
-              : `Pas de tarif pour ${destination}`
-          }),
+          JSON.stringify({ success: true, ...result }),
           { headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }

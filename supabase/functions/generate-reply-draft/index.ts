@@ -32,6 +32,7 @@ serve(async (req: Request) => {
   // ── Auth ──
   const auth = await requireUser(req);
   if (!("user" in auth)) return auth;
+  const userId = auth.user.id;
 
   // ── Parse body ──
   let body: Record<string, unknown>;
@@ -175,7 +176,7 @@ serve(async (req: Request) => {
         if (!active.data) {
           const inserted = await serviceClient.from("client_gap_requests").insert({
             case_id: caseId, gap_key: gapKey, source_timeline_event_id: eventId,
-            draft_subject: draft.subject, draft_body: draft.body, status: "drafted", created_by: auth.user.id,
+            draft_subject: draft.subject, draft_body: draft.body, status: "drafted", created_by: userId,
           });
           // Re-read even on23505 or an uncertain response; never blindly repeat an insert.
           if (inserted.error?.code === "PT409") return "CLIENT_GAP_SCOPE_CHANGED";

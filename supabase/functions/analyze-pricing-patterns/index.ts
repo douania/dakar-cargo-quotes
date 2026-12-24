@@ -2,6 +2,7 @@ import { requireUser } from "../_shared/auth.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { storeKnowledgeCandidate } from "../_shared/learned-knowledge-candidates.ts";
 
 const PRICING_ANALYSIS_PROMPT = `Tu es un expert en analyse de structures de prix et cotations logistiques maritimes.
 
@@ -291,53 +292,39 @@ Identifie les patterns de pricing, les ratios entre postes de coûts, et où les
       });
     }
     
-    // Upsert knowledge entries
-    let savedCount = 0;
+    // Une connaissance validée n'est jamais modifiée, même en relance forcée.
+    const counts = { inserted: 0, updated: 0, kept: 0, protected: 0, duplicate: 0, failed: 0 };
     for (const entry of knowledgeEntries) {
-      // Check if exists
-      const { data: existing } = await supabase
-        .from('learned_knowledge')
-        .select('id, confidence')
-        .eq('name', entry.name)
-        .single();
-      
-      if (existing && !forceReanalyze) {
-        // Update only if new confidence is higher
-        if ((entry.confidence || 0) > (existing.confidence || 0)) {
-          await supabase
-            .from('learned_knowledge')
-            .update({
-              data: entry.data,
-              description: entry.description,
-              confidence: entry.confidence,
-              updated_at: new Date().toISOString()
-            })
-            .eq('id', existing.id);
-          savedCount++;
-        }
-      } else {
-        // Insert new or force update
-        if (existing) {
-          await supabase
-            .from('learned_knowledge')
-            .update({
-              data: entry.data,
-              description: entry.description,
-              confidence: entry.confidence,
-              updated_at: new Date().toISOString()
-            })
-            .eq('id', existing.id);
-        } else {
-          await supabase
-            .from('learned_knowledge')
-            .insert(entry);
-        }
-        savedCount++;
-      }
+      const { outcome } = await storeKnowledgeCandidate(
+        supabase,
+        entry,
+        (existingConfidence) => Boolean(forceReanalyze) || entry.confidence > existingConfidence,
+      );
+      counts[outcome]++;
     }
+    const savedCount = counts.inserted + counts.updated;
+    const knowledgeCounts = {
+      knowledge_saved: savedCount,
+      knowledge_kept: counts.kept,
+      knowledge_protected: counts.protected,
+      knowledge_duplicates: counts.duplicate,
+      knowledge_failed: counts.failed
+    };
     
     console.log(`Saved ${savedCount} knowledge entries`);
     
+    // Échec partiel ou total : le signaler avant de mettre à jour le profil.
+    if (counts.failed > 0) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: `${counts.failed} connaissance(s) non enregistrée(s). Relancez l'analyse.`,
+          ...knowledgeCounts
+        }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     // 9. Update expert profile with pricing intelligence
     if (expert) {
       await supabase
@@ -362,7 +349,7 @@ Identifie les patterns de pricing, les ratios entre postes de coûts, et où les
           templates: pricingPatterns.templates_identified?.length || 0,
           formulas: pricingPatterns.calculation_formulas?.length || 0
         },
-        knowledge_saved: savedCount,
+        ...knowledgeCounts,
         full_analysis: pricingPatterns,
         notes: pricingPatterns.notes
       }),
