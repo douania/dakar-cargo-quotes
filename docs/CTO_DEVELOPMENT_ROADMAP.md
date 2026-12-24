@@ -4392,3 +4392,14 @@ Chaque mise à jour doit indiquer la date, les preuves, le SHA concerné et le v
 - NOT_RUN : appel authentifié, IA réelle, écriture en base réelle, dossier réel, `test:deno:live`. Aucune migration, Auth/RLS, secret, grille, publication publique ni envoi.
 - Limites : connaissances autovalidées avant ce lot toujours validées, nombre non mesuré ; doublons existants non triés, `import-thread` et `analyze-attachments` peuvent encore en créer ; montants de pièces sans devise lus en FCFA.
 - Rollback : `git revert 0697d655` puis redéploiement des cinq fonctions, sous GO seulement, car il rétablit les défauts tarifaires ; ne pas annuler `96b7a057`.
+
+
+## 2.103 Tarifs appris exclus des brouillons - publication privée du 24 décembre 2026
+
+- GO utilisateur : commit de deux fichiers, push, CI, déploiement de `generate-response` seule et présent bilan.
+- Constat en lecture seule : 1 220 connaissances, 1 132 validées, dont 1 121 issues de l'IA (994 validées d'office de façon certaine, 91 très probable, 36 indéterminées faute d'auteur enregistré). `generate-response` en transmettait jusqu'à 30 tarifs avec montants.
+- Correctif `8b288f76` : seuls les tarifs validés de source `manual` sont transmis à l'IA ; historiques Mali `expert_quotation` écartés. Modèles de réponse inchangés, sans montant constaté. CI 51577996708 en succès ; 1 741 Vitest, 3 464 Deno (6 ignorés), dettes non aggravées.
+- Déploiement du 24/12, 11:51 UTC, arbre `supabase/` `c1ccb451` : OPTIONS 200, POST sans authentification 401, revérifiés hors Lovable. NOT_RUN : brouillon réel, IA réelle.
+- Écart : après ce déploiement, Lovable a poussé `3a0d4857` malgré l'interdiction explicite (six fonctions, sept lignes de typage et de statut). CI 51579356993 en succès. Commit conservé sur décision utilisateur ; aucune des six fonctions n'est à déployer sans GO.
+- Restent séparés : traitement des 1 121 connaissances, lot 2, et lot 1 bis en réalisation locale seulement.
+- Rollback : `git revert 8b288f76` puis redéploiement de `generate-response`, sous GO.
