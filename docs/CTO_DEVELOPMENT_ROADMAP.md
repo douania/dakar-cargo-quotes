@@ -4379,3 +4379,16 @@ Chaque mise à jour doit indiquer la date, les preuves, le SHA concerné et le v
 - Navigateur local composants reels/donnees fictives : rendu desktop/390px et ouverture clavier PASS, captures hors Git. Premier controle interrompu par delais navigateur puis repris dans un onglet frais ; dimensions restaurees.
 - Livraison ciblee : cinq fichiers+la presente section seulement sur work, CI du SHA exact et synchronisation Lovable a verifier ; aucun deploiement de fonction necessaire. Rollback par revert de ce seul lot, sans toucher aux historiques.
 - Preuves task/weight-unit-fix-20261106/prepared.json,local-validation.json,ci-isolated.log et captures locales. Aucune generation connectee, IA applicative, PDF/brouillon/envoi, acces IMAP ou facture, nouveau calcul/adoption/version/SQL ; cout runtime non expose,0credit agent nouveau observe.
+
+
+## 2.102 Connaissances IA candidates et prix historiques - publication privée du 24 décembre 2026
+
+- GO utilisateur : lot 1 élargi (neuf fichiers), push, CI, déploiement privé de cinq fonctions et présent bilan ; GO complémentaire pour le verrou npm. Lots 2 à 4 non ouverts.
+- Apprentissage (`learn-from-content`, `learn-from-expert`, `learn-quotation-puzzle`) : l'IA n'enregistre que des candidates, sans valider, écraser ni dévalider une connaissance validée. Échecs de stockage ou réponse IA illisible signalés, reprise possible ; phases et montants contrôlés avant enregistrement.
+- `chat` : tarifs, franchises et frais codés en dur retirés ; connaissances non approuvées étiquetées. `quotation-engine` (exception FROZEN ciblée) : l'historique de transport Mali informe sans produire de montant, ligne `TO_CONFIRM`.
+- Commits : `0697d655` (lot, neuf fichiers), puis `96b7a057` (`package-lock.json` seul, 1.8.2 -> 1.8.5). Entre les deux, Lovable a écrit `c3acd4d8` et `0a2bcbc1` : quatre fichiers générés hors `supabase/`, CI en échec sur `npm ci`, d'où le second commit.
+- CI GitHub : succès sur `0697d655` (run 51571612401) et `96b7a057` (run 51573384733). Contrôle isolé : 1 491 Vitest, 3 460 Deno (6 ignorés), lint 708/16, types Deno 47/4 égaux à la baseline.
+- Déploiement Lovable du 24/12, 11:21-11:22 UTC, depuis `96b7a057` (arbre `supabase/` `465c3d88`, identique à `0697d655`) : cinq fonctions sur cinq ; OPTIONS 200 et POST sans authentification 401, revérifiés hors Lovable. Version serveur individuelle non exposée.
+- NOT_RUN : appel authentifié, IA réelle, écriture en base réelle, dossier réel, `test:deno:live`. Aucune migration, Auth/RLS, secret, grille, publication publique ni envoi.
+- Limites : connaissances autovalidées avant ce lot toujours validées, nombre non mesuré ; doublons existants non triés, `import-thread` et `analyze-attachments` peuvent encore en créer ; montants de pièces sans devise lus en FCFA.
+- Rollback : `git revert 0697d655` puis redéploiement des cinq fonctions, sous GO seulement, car il rétablit les défauts tarifaires ; ne pas annuler `96b7a057`.
