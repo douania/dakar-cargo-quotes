@@ -3,7 +3,7 @@ import { requireWorkspaceToken } from "../_shared/auth.ts";
 // Auth model: SUPABASE_ANON_KEY + caller Authorization JWT. No service_role.
 // Writes only public.commodity_classification_candidates under caller RLS.
 // No quote_facts / case_facts / cargo.* / pricing_runs writes. No run-pricing.
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { z } from "npm:zod@3";
 
@@ -70,7 +70,7 @@ const json = (body: unknown, status = 200) =>
   });
 
 async function findCurrentCandidate(
-  supabase: ReturnType<typeof createClient>,
+  supabase: SupabaseClient,
   caseId: string,
   articleId: string | null,
   padCategory: string,

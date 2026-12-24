@@ -1,7 +1,7 @@
 import { requireUser } from "../_shared/auth.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import ExcelJS from "https://esm.sh/exceljs@4.4.0";
+import * as ExcelJS from "https://esm.sh/exceljs@4.4.0";
 
 interface QuotationLine {
   category: string;

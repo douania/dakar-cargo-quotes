@@ -481,7 +481,7 @@ serve(async (req) => {
         }
         
         // Try exact match first
-        const { data: rate, error } = await supabase
+        let { data: rate, error } = await supabase
           .from('local_transport_rates')
           .select('*')
           .eq('is_active', true)

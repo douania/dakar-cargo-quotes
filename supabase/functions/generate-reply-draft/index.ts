@@ -31,7 +31,7 @@ serve(async (req: Request) => {
 
   // ── Auth ──
   const auth = await requireUser(req);
-  if (auth instanceof Response) return auth;
+  if (!("user" in auth)) return auth;
 
   // ── Parse body ──
   let body: Record<string, unknown>;

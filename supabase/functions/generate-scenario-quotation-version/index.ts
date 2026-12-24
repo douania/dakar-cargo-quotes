@@ -127,7 +127,7 @@ Deno.serve(async (req: Request) => {
         functionName: FUNCTION_NAME,
         op: "create_scenario_output",
         userId,
-        status: code === "UPSTREAM_DB_ERROR" ? "fatal_error" : "validation_error",
+        status: "fatal_error",
         errorCode: code,
         httpStatus: code === "FORBIDDEN_OWNER" ? 403 : code === "CONFLICT_INVALID_STATE" ? 409 : 400,
         durationMs: Date.now() - startedAt,
