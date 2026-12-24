@@ -57,6 +57,8 @@ export async function captureEngine(handler: Handler, options: {
   request?: FixtureRow;
   zones?: FixtureRow[];
   zoneError?: boolean;
+  /** Synthetic rows for extra read-only tables. */
+  tables?: Record<string, FixtureRow[]>;
 } = {}) {
   const originalFetch = globalThis.fetch;
   const keys = [
@@ -104,6 +106,7 @@ export async function captureEngine(handler: Handler, options: {
     const tables: Record<string, FixtureRow[]> = {
       delivery_zones: options.zones ?? fixtureZones,
       local_transport_rates: fixtureRates,
+      ...options.tables,
     };
     let rows = [...(tables[table] ?? [])];
     for (const [key, expression] of url.searchParams) {

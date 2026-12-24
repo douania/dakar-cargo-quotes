@@ -758,12 +758,16 @@ async function calculateMaliTransport(
   };
 }
 
-async function findSimilarHistoricalMaliTransport(
+// Lieu comparé en entier : « Mali » seul ne rapproche jamais deux villes.
+const maliPlaceKey = (value: unknown): string =>
+  normalize(String(value ?? '')).split(/[^a-z0-9]+/).filter((word) => word && word !== 'mali').join(' ');
+
+/** Information non chiffrante : même ville et même gabarit, sans aucun montant. */
+async function findHistoricalMaliTransportDate(
   supabase: any,
   destination: string,
   containerType: string
-): Promise<{ amount: number; source: string; date: string; destination: string } | null> {
-  // Search learned_knowledge for similar Mali transport
+): Promise<string | null> {
   const { data } = await supabase
     .from('learned_knowledge')
     .select('*')
@@ -772,53 +776,17 @@ async function findSimilarHistoricalMaliTransport(
     .or('name.ilike.%Transport%Mali%,name.ilike.%Inland%Mali%,description.ilike.%Mali%')
     .order('created_at', { ascending: false })
     .limit(20);
-  
-  if (!data || data.length === 0) return null;
-  
-  const destUpper = destination.toUpperCase();
+
+  const place = maliPlaceKey(destination);
   const containerPrefix = containerType.replace(/['\s]/g, '').slice(0, 2);
-  
-  for (const entry of data) {
+  if (!place) return null;
+  for (const entry of data || []) {
     const entryData = entry.data || {};
-    const entryDest = (entryData.destination || entry.description || '').toUpperCase();
-    const entryContainer = (entryData.container_type || entryData.containerType || '').toUpperCase();
-    
-    // Check if destination is similar (same city or nearby)
-    const destWords = destUpper.split(/[\s,-]+/);
-    const entryWords = entryDest.split(/[\s,-]+/);
-    const hasDestMatch = destWords.some((w: string) => entryWords.some((ew: string) => 
-      w.length > 3 && ew.length > 3 && (w.includes(ew) || ew.includes(w))
-    ));
-    
-    // Check container type match
-    const hasContainerMatch = entryContainer.includes(containerPrefix);
-    
-    if (hasDestMatch && hasContainerMatch) {
-      const amount = entryData.montant || entryData.amount || entryData.total;
-      if (amount && amount > 0) {
-        // Increment usage count
-        try {
-          await supabase
-            .from('learned_knowledge')
-            .update({ 
-              usage_count: (entry.usage_count || 0) + 1,
-              last_used_at: new Date().toISOString()
-            })
-            .eq('id', entry.id);
-        } catch (e) {
-          console.error('Failed to increment usage_count:', e);
-        }
-        
-        return {
-          amount,
-          source: entry.name,
-          date: entry.created_at,
-          destination: entryData.destination || entry.description
-        };
-      }
+    const entryContainer = String(entryData.container_type || entryData.containerType || '');
+    if (maliPlaceKey(entryData.destination) === place && entryContainer.includes(containerPrefix)) {
+      return entry.created_at;
     }
   }
-  
   return null;
 }
 
@@ -1828,56 +1796,34 @@ export async function generateQuotationLines(
           }
           
         } else {
-          // Fallback: try historical match for Mali
-          const historicalMali = await findSimilarHistoricalMaliTransport(
+          // Exception FROZEN (GO utilisateur du 24/12/2026) limitée à ce bloc : comme hors
+          // Mali (P0-D-3), l'historique informe mais ne produit plus aucun montant.
+          const historicalDate = await findHistoricalMaliTransportDate(
             supabase,
             request.finalDestination,
             container.type
           );
-          
-          if (historicalMali) {
-            lines.push({
-              id: `transport_mali_hist_${container.type.toLowerCase()}_${lines.length}`,
-              bloc: 'operationnel',
-              category: 'Transport Mali',
-              description: `Transport ${container.type} → ${request.finalDestination}`,
-              amount: historicalMali.amount * container.quantity,
-              currency: 'FCFA',
-              containerType: container.type,
-              source: {
-                type: 'HISTORICAL',
-                reference: `${historicalMali.source} (${new Date(historicalMali.date).toLocaleDateString('fr-FR')})`,
-                confidence: 0.75,
-                historicalMatch: {
-                  originalDate: historicalMali.date,
-                  originalRoute: historicalMali.destination,
-                  similarityScore: 75
-                }
-              },
-              notes: `Basé sur tarif historique ${historicalMali.destination}`,
-              isEditable: true
-            });
-            warnings.push(`Transport Mali basé sur historique ${historicalMali.destination} - À confirmer`);
-          } else {
-            // No normative data — flag for human confirmation (no invented amount)
-            lines.push({
-              id: `transport_mali_est_${container.type.toLowerCase()}_${lines.length}`,
-              bloc: 'operationnel',
-              category: 'Transport Mali',
-              description: `Transport ${container.type} → ${request.finalDestination}`,
-              amount: null,
-              currency: 'FCFA',
-              containerType: container.type,
-              source: {
-                type: 'TO_CONFIRM',
-                reference: 'Aucune donnée normative — zone non référencée',
-                confidence: 0
-              },
-              notes: 'Aucune donnée normative — confirmation humaine requise. Contacter transporteur.',
-              isEditable: true
-            });
-            warnings.push(`Transport Mali: aucune donnée normative pour ${request.finalDestination} — à confirmer`);
-          }
+          const historicalHint = historicalDate
+            ? ` Information non chiffrante : un historique existe pour cette ville (${new Date(historicalDate).toLocaleDateString('fr-FR')}) — non retenu comme tarif.`
+            : '';
+          // No normative data — flag for human confirmation (no invented amount)
+          lines.push({
+            id: `transport_mali_est_${container.type.toLowerCase()}_${lines.length}`,
+            bloc: 'operationnel',
+            category: 'Transport Mali',
+            description: `Transport ${container.type} → ${request.finalDestination}`,
+            amount: null,
+            currency: 'FCFA',
+            containerType: container.type,
+            source: {
+              type: 'TO_CONFIRM',
+              reference: 'Aucune donnée normative — zone non référencée',
+              confidence: 0
+            },
+            notes: `Aucune donnée normative — confirmation humaine requise. Contacter transporteur.${historicalHint}`,
+            isEditable: true
+          });
+          warnings.push(`Transport Mali: aucune donnée normative pour ${request.finalDestination} — à confirmer`);
         }
       }
       

@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { requireUser } from "../_shared/auth.ts";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { isUsableExtraction, storeKnowledgeCandidate } from "../_shared/learned-knowledge-candidates.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -103,7 +104,7 @@ Réponds UNIQUEMENT avec un JSON valide:
   "summary": "Profil complet de l'expert en 3-4 phrases"
 }`;
 
-serve(async (req) => {
+export const learnFromExpertHandler = async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -132,11 +133,12 @@ serve(async (req) => {
     console.log(`Learning from expert: ${expertEmail}`);
 
     // Get or create expert profile
-    const { data: expert, error: expertError } = await supabase
+    const { data: existingExpert, error: expertError } = await supabase
       .from('expert_profiles')
       .select('*')
       .eq('email', expertEmail)
       .maybeSingle();
+    let expert = existingExpert;
 
     if (!expert) {
       const { data: newExpert, error } = await supabase
@@ -256,6 +258,50 @@ ${email.body_text?.substring(0, 2500) || '(contenu vide)'}
 
     console.log(`Extracted ${analysisResult.extractions?.length || 0} knowledge items`);
 
+    // Store individual knowledge items
+    const stored = [];
+    // Chaque extraction est comptée dans un seul résultat.
+    const counts = { inserted: 0, updated: 0, kept: 0, protected: 0, duplicate: 0, failed: 0 };
+    let ignoredCount = 0;
+    for (const extraction of (analysisResult.extractions || [])) {
+      if (!isUsableExtraction(extraction, 0.5)) {
+        ignoredCount++;
+        continue;
+      }
+
+      const result = await storeKnowledgeCandidate(supabase, {
+        category: extraction.category,
+        name: extraction.name,
+        description: extraction.description,
+        data: { ...extraction.data, expert_email: expertEmail },
+        source_type: 'expert_learning',
+        confidence: extraction.confidence
+      }, (existingConfidence) => forceRelearn || extraction.confidence > existingConfidence);
+
+      counts[result.outcome]++;
+      if (result.outcome === "inserted") stored.push(result.row);
+      if (result.outcome === "updated") stored.push({ ...extraction, updated: true });
+    }
+
+    // Échec partiel ou total : le signaler avant de dater l'apprentissage du profil.
+    if (counts.failed > 0) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: `${counts.failed} connaissance(s) non enregistrée(s). Relancez l'apprentissage.`,
+          extracted: analysisResult.extractions?.length || 0,
+          stored: stored.length,
+          updated: counts.updated,
+          kept: counts.kept,
+          protected: counts.protected,
+          duplicates: counts.duplicate,
+          failed: counts.failed,
+          ignored: ignoredCount
+        }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
     // Update expert profile with learned patterns
     const { error: updateError } = await supabase
       .from('expert_profiles')
@@ -275,60 +321,6 @@ ${email.body_text?.substring(0, 2500) || '(contenu vide)'}
       console.error("Error updating expert profile:", updateError);
     }
 
-    // Store individual knowledge items
-    const stored = [];
-    for (const extraction of (analysisResult.extractions || [])) {
-      if (extraction.confidence < 0.5) {
-        console.log("Skipping low confidence:", extraction.name);
-        continue;
-      }
-
-      // Check for existing
-      const { data: existing } = await supabase
-        .from('learned_knowledge')
-        .select('id, confidence')
-        .eq('category', extraction.category)
-        .eq('name', extraction.name)
-        .maybeSingle();
-
-      if (existing) {
-        // Update only if higher confidence or force relearn
-        if (forceRelearn || extraction.confidence > existing.confidence) {
-          await supabase
-            .from('learned_knowledge')
-            .update({
-              data: extraction.data,
-              confidence: extraction.confidence,
-              description: extraction.description,
-              source_type: 'expert_learning',
-              updated_at: new Date().toISOString()
-            })
-            .eq('id', existing.id);
-          
-          stored.push({ ...extraction, updated: true });
-        }
-      } else {
-        // Insert new
-        const { data: inserted, error } = await supabase
-          .from('learned_knowledge')
-          .insert({
-            category: extraction.category,
-            name: extraction.name,
-            description: extraction.description,
-            data: { ...extraction.data, expert_email: expertEmail },
-            source_type: 'expert_learning',
-            confidence: extraction.confidence,
-            is_validated: extraction.confidence >= 0.8
-          })
-          .select()
-          .single();
-
-        if (!error && inserted) {
-          stored.push(inserted);
-        }
-      }
-    }
-
     console.log(`Stored ${stored.length} knowledge items`);
 
     return new Response(
@@ -345,6 +337,12 @@ ${email.body_text?.substring(0, 2500) || '(contenu vide)'}
         threads_analyzed: Object.keys(threads).length,
         extracted: analysisResult.extractions?.length || 0,
         stored: stored.length,
+        updated: counts.updated,
+        kept: counts.kept,
+        protected: counts.protected,
+        duplicates: counts.duplicate,
+        failed: counts.failed,
+        ignored: ignoredCount,
         knowledge: stored
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -360,4 +358,5 @@ ${email.body_text?.substring(0, 2500) || '(contenu vide)'}
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
-});
+};
+if (Deno.env.get("LEARNED_KNOWLEDGE_DISABLE_SERVE") !== "1") serve(learnFromExpertHandler);

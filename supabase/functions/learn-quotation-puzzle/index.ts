@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { requireUser } from "../_shared/auth.ts";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { type KnowledgeCandidate, storeKnowledgeCandidate } from "../_shared/learned-knowledge-candidates.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -244,6 +245,69 @@ Réponds en JSON:
 
 const PHASE_ORDER = ["extract_request", "extract_clarifications", "extract_quotation", "extract_negotiation", "extract_contacts"];
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+const isAbsent = (value: unknown): boolean => value === undefined || value === null;
+const isOptionalRecord = (value: unknown): boolean => isAbsent(value) || isRecord(value);
+const isTariffLine = (line: unknown): boolean =>
+  isRecord(line) && (isAbsent(line.amount) || typeof line.amount === "number" || typeof line.amount === "string");
+
+/**
+ * Montant positif ou nul, ou null s'il n'est pas un nombre certain (« à confirmer », « 100-200 »).
+ * « 1,500 » et « 1.500 » peuvent valoir 1,5 ou 1500 : ils ne sont pas devinés.
+ */
+function readAmount(value: unknown): number | null {
+  const amount = typeof value === "string" ? readAmountText(value) : value;
+  // Contrôle après conversion : une très longue chaîne de chiffres devient Infinity.
+  return typeof amount === "number" && Number.isFinite(amount) && amount >= 0 ? amount : null;
+}
+
+function readAmountText(value: string): number | null {
+  const text = value.trim().replace(/[\s\u00a0\u202f]/g, " ");
+  if (/^\d+([.,]\d{1,2})?$/.test(text)) return Number(text.replace(",", "."));
+  const grouped = /^(\d{1,3})([ .,])\d{3}(?:\2\d{3})*(?:([.,])\d{1,2})?$/.exec(text);
+  if (!grouped || grouped[2] === grouped[3]) return null;
+  const [, , separator, decimal] = grouped;
+  if (separator !== " " && !decimal && text.split(separator).length === 2) return null;
+  return Number(text.split(separator).join("").replace(",", "."));
+}
+
+const currencyKey = (value: unknown): string | null => {
+  const code = typeof value === "string" ? value.trim().toUpperCase() : "";
+  return ["XOF", "FCFA", "CFA", "F CFA"].includes(code) ? "XOF" : code || null;
+};
+
+/** Total seulement si chaque ligne a un montant certain et si toutes ont la même devise. */
+function quotationTotal(lines: Array<{ amount?: unknown; currency?: unknown }>): { amount: number; currency: string | null } | null {
+  const amounts = lines.map(line => readAmount(line.amount));
+  const currency = currencyKey(lines[0]?.currency);
+  if (amounts.includes(null) || lines.some(line => currencyKey(line.currency) !== currency)) return null;
+  const amount = (amounts as number[]).reduce((sum, value) => sum + value, 0);
+  return Number.isFinite(amount) ? { amount, currency } : null;
+}
+
+/**
+ * Une étape n'est réussie que si l'IA rend au moins un champ prévu par sa consigne et si tous
+ * les champs relus par buildPuzzleState et storeKnowledge ont la structure attendue.
+ */
+const PHASE_RESULT_CHECKS: Record<string, (data: Record<string, unknown>) => boolean> = {
+  extract_request: ({ cargo, routing, timing }) =>
+    [cargo, routing, timing].some(isRecord) && [cargo, routing, timing].every(isOptionalRecord),
+  extract_clarifications: ({ clarifications, corrections, additional_constraints, puzzle_updates }) =>
+    ([clarifications, corrections, additional_constraints].some(Array.isArray) || isRecord(puzzle_updates)) &&
+    (isAbsent(puzzle_updates) || (isRecord(puzzle_updates) &&
+      [puzzle_updates.cargo, puzzle_updates.routing, puzzle_updates.timing].every(isOptionalRecord))),
+  extract_quotation: ({ quotation_found, tariff_lines, matching_criteria, carrier }) =>
+    quotation_found === false || (quotation_found === true &&
+      (isAbsent(tariff_lines) || (Array.isArray(tariff_lines) && tariff_lines.every(isTariffLine))) &&
+      isOptionalRecord(matching_criteria) && (isAbsent(carrier) || typeof carrier === "string")),
+  extract_negotiation: ({ negotiation_occurred }) => typeof negotiation_occurred === "boolean",
+  extract_contacts: ({ contacts }) => Array.isArray(contacts) && contacts.every(isRecord),
+};
+const isValidPhaseResult = (phase: string, data: unknown): boolean =>
+  isRecord(data) && !data.error && PHASE_RESULT_CHECKS[phase]?.(data) === true;
+
 interface PuzzleResult {
   phase: string;
   success: boolean;
@@ -296,7 +360,7 @@ async function getUserIdFromRequest(req: Request, supabaseUrl: string, supabaseA
   return user?.id || null;
 }
 
-serve(async (req) => {
+export const learnQuotationPuzzleHandler = async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -379,7 +443,9 @@ serve(async (req) => {
       if (typeof EdgeRuntime !== "undefined" && EdgeRuntime.waitUntil) {
         // @ts-expect-error -- EdgeRuntime.waitUntil available in Deno Deploy
         EdgeRuntime.waitUntil(
-          processAllPhases(supabase, lovableApiKey, newJob.id, threadId)
+          processAllPhases(supabase, lovableApiKey, newJob.id, threadId).catch(e => {
+            console.error("[Puzzle] Background worker error:", e);
+          })
         );
       } else {
         // Fallback: process first phase synchronously, rest will be via tick
@@ -524,25 +590,33 @@ serve(async (req) => {
 
     // Store knowledge
     const emailIds = (emails as Array<{ id: string }>).map(e => e.id);
-    const storedCount = await storeKnowledge(supabase, puzzleState, targetThreadId, emailIds, attachments);
+    const knowledge = await storeKnowledge(supabase, puzzleState, targetThreadId, emailIds, attachments);
 
-    console.log(`[Puzzle] SYNC analysis complete. Stored ${storedCount} knowledge items`);
+    console.log(`[Puzzle] SYNC analysis complete. Stored ${knowledge.stored} knowledge items, ${knowledge.failed} failed`);
 
+    const failedPhases = results.filter(r => !r.success).map(r => r.phase);
+    const failure = analysisFailure(results, knowledge.failed);
     return jsonResponse({
-      success: true,
+      success: !failure,
+      ...(failure ? { error: failure.error_message } : {}),
       thread_id: targetThreadId,
       email_count: emails.length,
       attachment_count: attachments.length,
       phases_completed: results.filter(r => r.success).map(r => r.phase),
+      phases_failed: failedPhases,
       puzzle: puzzleState,
-      knowledge_stored: storedCount,
-    });
+      knowledge_stored: knowledge.stored,
+      knowledge_protected: knowledge.protected,
+      knowledge_duplicates: knowledge.duplicates,
+      knowledge_failed: knowledge.failed,
+    }, failure ? 500 : 200);
 
   } catch (error) {
     console.error("[Puzzle] Error:", error);
     return errorResponse(String(error), 500);
   }
-});
+};
+if (Deno.env.get("LEARNED_KNOWLEDGE_DISABLE_SERVE") !== "1") serve(learnQuotationPuzzleHandler);
 
 // ============================================
 // BACKGROUND WORKER: Process all phases
@@ -591,7 +665,7 @@ async function processAllPhases(
     // Phase B: Skip if no new emails (early exit) - reuse previous puzzle
     if (newEmails.length === 0 && previouslyAnalyzedIds.length > 0) {
       console.log(`[Puzzle] No new emails for thread ${threadId}, reusing previous puzzle (no-op)`);
-      await updateJob(supabase, jobId, {
+      await saveFinalState(supabase, jobId, {
         status: "completed",
         progress: 100,
         current_phase: null,
@@ -670,33 +744,29 @@ async function processAllPhases(
     // Build final puzzle state (using ALL emails for complete picture)
     const results: PuzzleResult[] = PHASE_ORDER.map(p => ({
       phase: p,
-      success: !!partialResults[p] && !(partialResults[p] as { error?: string }).error,
+      success: isValidPhaseResult(p, partialResults[p]),
       data: partialResults[p]
     }));
     
     const finalPuzzle = buildPuzzleState(threadId, allEmails, allAttachments, results);
 
     // Store knowledge
-    const storedCount = await storeKnowledge(supabase, finalPuzzle, threadId, allEmailIds, allAttachments);
-
-    // Mark as completed - save ALL email IDs as analyzed for future incremental runs
+    const knowledge = await storeKnowledge(supabase, finalPuzzle, threadId, allEmailIds, allAttachments);
     const duration = Date.now() - startTime;
-    await updateJob(supabase, jobId, {
-      status: "completed",
-      progress: 100,
-      current_phase: null,
-      final_puzzle: finalPuzzle,
-      knowledge_stored: storedCount,
-      completed_at: new Date().toISOString(),
+    const outcome = await closeJob(supabase, jobId, finalPuzzle, results, knowledge, {
       duration_ms: duration,
-      emails_analyzed_ids: allEmailIds  // Phase B: Track ALL emails now analyzed
+      // Phase B: une étape IA en échec laisse les nouveaux emails à reprendre
+      emails_analyzed_ids: results.every(r => r.success) ? allEmailIds : previouslyAnalyzedIds
     });
 
-    console.log(`[Puzzle] Job ${jobId} completed in ${duration}ms. Stored ${storedCount} knowledge items. Analyzed ${allEmailIds.length} emails.`);
+    console.log(`[Puzzle] Job ${jobId} ${outcome.status} in ${duration}ms. Stored ${knowledge.stored} knowledge items.`);
 
   } catch (error) {
     console.error(`[Puzzle] Job ${jobId} failed:`, error);
-    await updateJob(supabase, jobId, {
+    // État final non enregistré : ne pas en écraser la cause. Le job reste « running »,
+    // devient inactif après 2 minutes et peut être repris par étapes.
+    if (error instanceof JobStateError) throw error;
+    await saveFinalState(supabase, jobId, {
       status: "failed",
       error_message: String(error),
       error_phase: currentPhase || null
@@ -714,18 +784,19 @@ async function runSinglePhase(
 ): Promise<Record<string, unknown>> {
   const jobId = job.id as string;
   const threadId = job.thread_id as string;
-  const completedPhases = (job.phases_completed as string[]) || [];
   const partialResults = (job.partial_results as Record<string, unknown>) || {};
+  // Une étape enregistrée comme terminée mais inexploitable est à refaire.
+  const completedPhases = ((job.phases_completed as string[]) || []).filter(p => isValidPhaseResult(p, partialResults[p]));
   const attempt = (job.attempt as number) || 1;
 
-  const nextPhaseIndex = completedPhases.length;
+  // La première étape manquante, et non la n-ième : une étape intermédiaire a pu échouer.
+  const nextPhaseName = PHASE_ORDER.find(p => !completedPhases.includes(p));
 
   // All phases done, finalize
-  if (nextPhaseIndex >= PHASE_ORDER.length) {
+  if (!nextPhaseName) {
     return await finalizeJob(supabase, job);
   }
 
-  const nextPhaseName = PHASE_ORDER[nextPhaseIndex];
   const phase = PUZZLE_PHASES[nextPhaseName as keyof typeof PUZZLE_PHASES];
 
   console.log(`[Puzzle] Tick: Job ${jobId} executing phase ${nextPhaseName} (attempt ${attempt + 1})`);
@@ -749,14 +820,15 @@ async function runSinglePhase(
       return sum + (ph?.weight || 0);
     }, 0);
 
-    await updateJob(supabase, jobId, {
-      current_phase: PHASE_ORDER[nextPhaseIndex + 1] || null,
+    const saved = await updateJob(supabase, jobId, {
+      current_phase: PHASE_ORDER.find(p => !newCompletedPhases.includes(p)) || null,
       phases_completed: newCompletedPhases,
       partial_results: newPartialResults,
       progress,
       last_heartbeat: new Date().toISOString(),
       attempt: attempt + 1
     });
+    if (!saved) throw new Error("Étape non enregistrée");
 
     return {
       job_id: jobId,
@@ -786,6 +858,57 @@ async function runSinglePhase(
   }
 }
 
+class JobStateError extends Error {}
+
+/** Cause d'échec du traitement complet, ou null s'il a produit un résultat exploitable. */
+function analysisFailure(results: PuzzleResult[], failedWrites: number): { error_message: string; error_phase: string } | null {
+  if (failedWrites > 0) {
+    return { error_message: `${failedWrites} connaissance(s) non enregistrée(s). Relancez l'analyse.`, error_phase: "knowledge_storage" };
+  }
+  if (results.length > 0 && !results.some(r => r.success)) {
+    return { error_message: "Aucune étape de l'analyse n'a abouti. Relancez l'analyse.", error_phase: results[0].phase };
+  }
+  return null;
+}
+
+// Un état final doit être réellement enregistré avant d'être annoncé.
+async function saveFinalState(supabase: SupabaseClient, jobId: string, updates: Record<string, unknown>) {
+  for (const delayMs of [0, 200, 400]) {
+    if (delayMs) await new Promise(resolve => setTimeout(resolve, delayMs));
+    if (await updateJob(supabase, jobId, updates)) return;
+  }
+  throw new JobStateError("État final de l'analyse non enregistré. Relancez la reprise.");
+}
+
+// Clôture commune à l'arrière-plan et à la reprise par étapes. En cas d'échec, les emails ne
+// sont pas marqués analysés : une relance les reprend, sans dupliquer les connaissances écrites.
+async function closeJob(
+  supabase: SupabaseClient,
+  jobId: string,
+  finalPuzzle: PuzzleState,
+  results: PuzzleResult[],
+  knowledge: { stored: number; failed: number },
+  completion: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const failure = analysisFailure(results, knowledge.failed);
+  const failedPhases = results.filter(r => !r.success).map(r => r.phase);
+  const state: Record<string, unknown> = failure
+    ? { status: "failed", ...failure, emails_analyzed_ids: [] }
+    : {
+      status: "completed",
+      progress: 100,
+      current_phase: null,
+      completed_at: new Date().toISOString(),
+      error_message: failedPhases.length ? `Analyse partielle, étapes sans résultat : ${failedPhases.join(", ")}` : null,
+      error_phase: failedPhases[0] ?? null,
+      ...completion
+    };
+  state.final_puzzle = finalPuzzle;
+  state.knowledge_stored = knowledge.stored;
+  await saveFinalState(supabase, jobId, state);
+  return { job_id: jobId, ...state };
+}
+
 // Finalize a completed job
 async function finalizeJob(
   supabase: SupabaseClient,
@@ -807,45 +930,38 @@ async function finalizeJob(
   // Build puzzle state
   const results: PuzzleResult[] = PHASE_ORDER.map(p => ({
     phase: p,
-    success: !!partialResults[p] && !(partialResults[p] as { error?: string }).error,
+    success: isValidPhaseResult(p, partialResults[p]),
     data: partialResults[p]
   }));
   
-  const finalPuzzle = buildPuzzleState(threadId, emails, attachments, results);
+  try {
+    const finalPuzzle = buildPuzzleState(threadId, emails, attachments, results);
 
-  // Store knowledge
-  const emailIds = (emails as Array<{ id: string }>).map(e => e.id);
-  const storedCount = await storeKnowledge(supabase, finalPuzzle, threadId, emailIds, attachments);
+    // Store knowledge
+    const emailIds = (emails as Array<{ id: string }>).map(e => e.id);
+    const knowledge = await storeKnowledge(supabase, finalPuzzle, threadId, emailIds, attachments);
 
-  // Calculate duration
-  const duration = startedAt ? Date.now() - new Date(startedAt).getTime() : null;
+    // Calculate duration
+    const duration = startedAt ? Date.now() - new Date(startedAt).getTime() : null;
 
-  // Update job
-  await updateJob(supabase, jobId, {
-    status: "completed",
-    progress: 100,
-    current_phase: null,
-    final_puzzle: finalPuzzle,
-    knowledge_stored: storedCount,
-    completed_at: new Date().toISOString(),
-    duration_ms: duration
-  });
-
-  return {
-    job_id: jobId,
-    status: "completed",
-    final_puzzle: finalPuzzle,
-    knowledge_stored: storedCount,
-    duration_ms: duration
-  };
+    return await closeJob(supabase, jobId, finalPuzzle, results, knowledge, { duration_ms: duration });
+  } catch (error) {
+    if (error instanceof JobStateError) throw error;
+    // Erreur imprévue sur des données déjà enregistrées : elle se répéterait à chaque reprise.
+    // Clore en échec permet de lancer une nouvelle analyse.
+    console.error(`[Puzzle] Finalizing job ${jobId} failed:`, error);
+    const state = { status: "failed", error_message: String(error), error_phase: "knowledge_storage", emails_analyzed_ids: [] };
+    await saveFinalState(supabase, jobId, state);
+    return { job_id: jobId, ...state };
+  }
 }
 
-// Update job in database
+// Update job in database (false si l'écriture a échoué)
 async function updateJob(
   supabase: SupabaseClient,
   jobId: string,
   updates: Record<string, unknown>
-) {
+): Promise<boolean> {
   const { error } = await supabase
     .from("puzzle_jobs")
     .update(updates)
@@ -854,6 +970,7 @@ async function updateJob(
   if (error) {
     console.error(`[Puzzle] Failed to update job ${jobId}:`, error);
   }
+  return !error;
 }
 
 // ============================================
@@ -1094,8 +1211,9 @@ async function runPhase(
   const data = await response.json();
   const content = data.choices?.[0]?.message?.content || "{}";
 
+  let result: unknown;
   try {
-    return extractAndParseJSON<any>(content ?? "{}", {
+    result = extractAndParseJSON<unknown>(content, {
       label: "learn-quotation-puzzle",
       maxLogChars: 500,
       expectRoot: "object",
@@ -1103,6 +1221,9 @@ async function runPhase(
   } catch (e) {
     throw new Error("Invalid JSON response from AI");
   }
+  // HTTP 200 ne suffit pas : une réponse vide ou un refus n'est pas une étape réussie.
+  if (!isValidPhaseResult(phaseName, result)) throw new Error("Réponse IA vide ou hors format");
+  return result;
 }
 
 // ============================================
@@ -1255,29 +1376,41 @@ function buildPuzzleState(
 }
 
 // Store knowledge (abbreviated - same logic as original)
-async function storeKnowledge(
+export async function storeKnowledge(
   supabase: SupabaseClient,
   puzzle: PuzzleState,
   threadId: string,
   emailIds: string[],
   attachments: unknown[] = []
-): Promise<number> {
+): Promise<{ stored: number; protected: number; duplicates: number; failed: number }> {
   let stored = 0;
+  let protectedCount = 0;
+  let duplicates = 0;
+  let failed = 0;
+  // Les connaissances approuvées par un humain ne sont ni remplacées ni désapprouvées.
+  const storeCandidate = async (row: KnowledgeCandidate): Promise<boolean> => {
+    const { outcome } = await storeKnowledgeCandidate(supabase, row, () => true);
+    if (outcome === "protected") protectedCount++;
+    if (outcome === "duplicate") duplicates++;
+    if (outcome === "failed") failed++;
+    return outcome === "inserted" || outcome === "updated";
+  };
 
   // Store tariff lines
   for (const line of puzzle.tariff_lines as Array<{ amount?: number; service?: string; category?: string; currency?: string }>) {
-    if (!line.amount || line.amount <= 0) continue;
+    // Une ligne sans montant certain reste visible dans l'analyse mais n'est pas un tarif.
+    const amount = readAmount(line.amount);
+    if (!amount) continue;
 
     const name = `${line.service} - ${(puzzle.matching_criteria as Record<string, unknown>)?.destination_port || ""}`;
     
-    const { error } = await supabase
-      .from("learned_knowledge")
-      .upsert({
+    if (await storeCandidate({
         category: "tarif",
         name: name.substring(0, 100),
         description: `${line.category}: ${line.service}`,
         data: {
           ...line,
+          amount,
           carrier: puzzle.carrier,
           source_thread: threadId,
           extracted_from_puzzle: true,
@@ -1286,11 +1419,8 @@ async function storeKnowledge(
         source_type: "email",
         source_id: emailIds[0],
         confidence: 0.85,
-        is_validated: false,
         knowledge_type: "historical_tariff",
-      }, { onConflict: "name,category", ignoreDuplicates: false });
-
-    if (!error) stored++;
+      })) stored++;
   }
 
   // Store contacts
@@ -1314,14 +1444,13 @@ async function storeKnowledge(
 
   // Store quotation exchange
   if (puzzle.tariff_lines.length > 0) {
-    const totalAmount = (puzzle.tariff_lines as Array<{ amount?: number }>).reduce((sum, l) => sum + (l.amount || 0), 0);
+    const total = quotationTotal(puzzle.tariff_lines as Array<{ amount?: unknown; currency?: unknown }>);
+    const totalLabel = total ? `${total.amount} ${total.currency ?? "(devise non précisée)"}` : "total non calculable";
     
-    await supabase
-      .from("learned_knowledge")
-      .upsert({
+    if (await storeCandidate({
         category: "quotation_exchange",
         name: `Cotation ${(puzzle.routing as Record<string, unknown>)?.destination_city || "Unknown"} - Thread ${threadId.substring(0, 8)}`,
-        description: `Cotation complète: ${puzzle.tariff_lines.length} lignes, ${totalAmount} ${(puzzle.tariff_lines[0] as { currency?: string })?.currency || "EUR"}`,
+        description: `Cotation complète: ${puzzle.tariff_lines.length} lignes, ${totalLabel}`,
         data: {
           cargo: puzzle.cargo,
           routing: puzzle.routing,
@@ -1332,8 +1461,8 @@ async function storeKnowledge(
           arrival_date: puzzle.arrival_date,
           tariff_summary: {
             line_count: puzzle.tariff_lines.length,
-            total_amount: totalAmount,
-            currency: (puzzle.tariff_lines[0] as { currency?: string })?.currency,
+            total_amount: total?.amount ?? null,
+            currency: total?.currency ?? null,
           },
           negotiation: puzzle.negotiation,
           source_thread: threadId,
@@ -1344,20 +1473,15 @@ async function storeKnowledge(
         source_type: "email",
         source_id: emailIds[0],
         confidence: puzzle.puzzle_completeness / 100,
-        is_validated: false,
         knowledge_type: "complete_quotation",
-      }, { onConflict: "name,category" });
-
-    stored++;
+      })) stored++;
   }
 
   // Store carrier if detected
   if (puzzle.carrier) {
     const carrierName = puzzle.carrier.toUpperCase().includes("CMA") ? "CMA CGM" : puzzle.carrier;
     
-    const { error } = await supabase
-      .from("learned_knowledge")
-      .upsert({
+    if (await storeCandidate({
         category: "carrier",
         name: `Armateur: ${carrierName}`,
         description: `Compagnie maritime pour ${(puzzle.routing as Record<string, unknown>)?.origin_city || ""} → ${(puzzle.routing as Record<string, unknown>)?.destination_city || ""}`,
@@ -1380,31 +1504,28 @@ async function storeKnowledge(
         source_type: "email",
         source_id: emailIds[0],
         confidence: 0.85,
-        is_validated: false,
         knowledge_type: "carrier_info",
-      }, { onConflict: "name,category" });
-
-    if (!error) stored++;
+      })) stored++;
   }
 
   // Store tariff lines from attachments
   for (const att of attachments as Array<{ id: string; filename: string; extracted_data?: { tariff_lines?: Array<{ amount?: number; service?: string; description?: string; currency?: string; unit?: string; details?: string; notes?: string; container_types?: string[] }> } }>) {
-    if (!att.extracted_data?.tariff_lines) continue;
+    // Données issues d'une autre extraction IA : une ligne mal formée est ignorée.
+    if (!Array.isArray(att.extracted_data?.tariff_lines)) continue;
     
     for (const line of att.extracted_data.tariff_lines) {
-      if (!line.amount || line.amount <= 0) continue;
+      const amount = isTariffLine(line) ? readAmount(line.amount) : null;
+      if (!amount) continue;
       
       const lineName = `${line.service || line.description || "Service"} - ${(puzzle.routing as Record<string, unknown>)?.destination_port || (puzzle.routing as Record<string, unknown>)?.destination_city || "Export"}`;
       
-      const { error } = await supabase
-        .from("learned_knowledge")
-        .upsert({
+      if (await storeCandidate({
           category: "tarif",
           name: lineName.substring(0, 100),
           description: `Tarif extrait de ${att.filename}`,
           data: {
             service: line.service || line.description,
-            montant: line.amount,
+            montant: amount,
             devise: line.currency || "FCFA",
             unite: line.unit,
             details: line.details || line.notes,
@@ -1420,13 +1541,10 @@ async function storeKnowledge(
           source_type: "document",
           source_id: att.id,
           confidence: 0.95,
-          is_validated: false,
-          knowledge_type: "document_extracted_tariff",
-        }, { onConflict: "name,category" });
-
-      if (!error) stored++;
+          knowledge_type: "document_tariff", // varchar(20) : la valeur précédente était refusée
+        })) stored++;
     }
   }
 
-  return stored;
+  return { stored, protected: protectedCount, duplicates, failed };
 }

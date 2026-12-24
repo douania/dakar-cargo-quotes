@@ -84,43 +84,15 @@ Tu t'appuies uniquement sur :
 - Tarifs publiés par les compagnies maritimes desservant Dakar
 - Informations validées et fournies par l'utilisateur
 - **Documents uploadés dans le système** (cotations, factures, BL, manifestes)
-- **Connaissances apprises** des échanges emails et documents précédents
+- **Connaissances apprises** des échanges emails et documents précédents, selon leur statut d'approbation
 Tu ignores toute source vague, non datée ou non officielle.
 
-GRILLES TARIFAIRES OFFICIELLES
-
-**TARIFS THC DP WORLD DAKAR (Arrêté ministériel - homologué)**
-EXPORT (par TEU = 20') :
-| Classification | THC (FCFA) | Surcharge |
-|----------------|------------|-----------|
-| C1 - Coton (Mali/Sénégal) | 70 000 | Néant |
-| C2 - Produits Frigorifiques | 80 000 | Néant |
-| C3 - Produits Standards | 110 000 | +50% produits dangereux, +20% colis lourds |
-
-IMPORT (par TEU = 20') :
-| Classification | THC (FCFA) |
-|----------------|------------|
-| C4 - Produits de Base | 87 000 |
-| C5 - Produits Standards | 133 500 |
-
-TRANSIT (par TEU = 20') :
-| Classification | THC (FCFA) |
-|----------------|------------|
-| C6 - Import/Export | 110 000 |
-
-Note : Pour conteneur 40', multiplier par 2 le tarif TEU.
-
-**FRANCHISES MAGASINAGE PORT AUTONOME DE DAKAR**
-| Type de marchandise | Franchise |
-|---------------------|-----------|
-| Import Sénégal | 7 jours |
-| Transit conventionnel | 20 jours |
-| Véhicules en transit | 12 jours |
-
-**HONORAIRES SODATRA (base) :**
-- Dédouanement conteneur : ~150 000 FCFA
-- Dédouanement véhicule : ~120 000 FCFA
-- Dédouanement aérien : ~100 000 FCFA`;
+MONTANTS ET CONNAISSANCES
+- Ces consignes ne contiennent aucun tarif, franchise ni honoraire. Ne cite jamais un montant de mémoire.
+- N'annonce un montant que s'il figure dans le CONTEXTE ACTUEL ou s'il est fourni par l'utilisateur, en nommant sa source.
+- Une connaissance [CANDIDATE NON APPROUVÉE] est une extraction automatique non vérifiée : signale-le, ne la présente jamais comme un tarif officiel ou ferme.
+- Une connaissance [APPROUVÉE] n'est pas pour autant un tarif officiel : vérifie sa date et ses conditions.
+- Sans source disponible, réponds « à confirmer » et oriente vers le calcul du dossier de cotation.`;
 
 // Extract keywords from user message for document search
 function extractSearchKeywords(message: string): string[] {
@@ -147,7 +119,7 @@ function detectQueryType(message: string): { isDocument: boolean; isEmail: boole
   };
 }
 
-serve(async (req) => {
+export const chatHandler = async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -241,7 +213,7 @@ serve(async (req) => {
       
       const { data: knowledge } = await supabase
         .from('learned_knowledge')
-        .select('category, name, description, data, confidence')
+        .select('category, name, description, data, confidence, is_validated')
         .gte('confidence', 0.5)
         .order('usage_count', { ascending: false })
         .limit(15);
@@ -258,7 +230,8 @@ serve(async (req) => {
         for (const [cat, items] of Object.entries(grouped)) {
           contextAdditions += `\n**${cat.toUpperCase()}**`;
           for (const item of items) {
-            contextAdditions += `\n• ${item.name} (confiance: ${Math.round(item.confidence * 100)}%)`;
+            const status = item.is_validated === true ? '[APPROUVÉE]' : '[CANDIDATE NON APPROUVÉE]';
+            contextAdditions += `\n• ${item.name} ${status} (confiance d'extraction: ${Math.round(item.confidence * 100)}%)`;
             contextAdditions += `\n  ${item.description}`;
             if (cat === 'tarif' || cat === 'contact') {
               contextAdditions += `\n  Données: ${JSON.stringify(item.data)}`;
@@ -347,4 +320,5 @@ serve(async (req) => {
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
-});
+};
+if (Deno.env.get("LEARNED_KNOWLEDGE_DISABLE_SERVE") !== "1") serve(chatHandler);

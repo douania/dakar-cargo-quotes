@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { requireUser } from "../_shared/auth.ts";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { isUsableExtraction, storeKnowledgeCandidate } from "../_shared/learned-knowledge-candidates.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -122,7 +123,7 @@ RÈGLES IMPORTANTES:
 
 Si aucune connaissance exploitable n'est trouvée, retourne: { "extractions": [] }`;
 
-serve(async (req) => {
+export const learnFromContentHandler = async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
@@ -271,68 +272,59 @@ ${att.extracted_data ? JSON.stringify(att.extracted_data, null, 2) : '(aucune do
         maxLogChars: 500,
         expectRoot: "object",
       });
-      extractions = parsed.extractions || [];
+      if (!Array.isArray(parsed.extractions)) throw new Error("extractions absentes");
+      extractions = parsed.extractions;
     } catch (e) {
+      // Une réponse illisible n'est pas une absence de connaissance : la source reste à reprendre.
       console.error("Failed to parse AI response (learn-from-content):", (e as Error).message);
-      extractions = [];
+      throw new Error("Réponse IA illisible");
     }
 
     console.log(`Extracted ${extractions.length} knowledge items`);
 
     // Store learned knowledge
     const stored = [];
+    // Chaque extraction est comptée dans un seul résultat.
+    const counts = { inserted: 0, updated: 0, kept: 0, protected: 0, duplicate: 0, failed: 0 };
+    let ignoredCount = 0;
     for (const extraction of extractions) {
-      if (extraction.confidence < 0.3) {
-        console.log("Skipping low confidence extraction:", extraction.name);
+      if (!isUsableExtraction(extraction, 0.3)) {
+        ignoredCount++;
         continue;
       }
 
-      // Check for duplicates or similar knowledge
-      const { data: existing } = await supabase
-        .from('learned_knowledge')
-        .select('id, confidence, usage_count')
-        .eq('category', extraction.category)
-        .eq('name', extraction.name)
-        .maybeSingle();
+      const result = await storeKnowledgeCandidate(supabase, {
+        category: extraction.category,
+        name: extraction.name,
+        description: extraction.description,
+        data: extraction.data,
+        source_type: contentType,
+        source_id: contentId,
+        confidence: extraction.confidence
+      }, (existingConfidence) => forceRelearn || extraction.confidence > existingConfidence);
 
-      if (existing && !forceRelearn) {
-        // Update confidence if new extraction has higher confidence
-        if (extraction.confidence > existing.confidence) {
-          await supabase
-            .from('learned_knowledge')
-            .update({
-              data: extraction.data,
-              confidence: extraction.confidence,
-              description: extraction.description
-            })
-            .eq('id', existing.id);
-          
-          console.log("Updated existing knowledge:", extraction.name);
-        }
-        continue;
-      }
+      counts[result.outcome]++;
+      if (result.outcome === "inserted" || (forceRelearn && result.outcome === "updated")) stored.push(result.row);
+    }
 
-      const { data: inserted, error } = await supabase
-        .from('learned_knowledge')
-        .insert({
-          category: extraction.category,
-          name: extraction.name,
-          description: extraction.description,
-          data: extraction.data,
-          source_type: contentType,
-          source_id: contentId,
-          confidence: extraction.confidence,
-          is_validated: extraction.confidence >= 0.8
-        })
-        .select()
-        .single();
-
-      if (error) {
-        console.error("Error storing knowledge:", error);
-        continue;
-      }
-
-      stored.push(inserted);
+    // Échec partiel ou total : le signaler et ne pas marquer la source comme traitée.
+    // La relance est sans risque, les connaissances déjà écrites sont retrouvées.
+    if (counts.failed > 0) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          error: `${counts.failed} connaissance(s) non enregistrée(s). Relancez l'apprentissage.`,
+          extracted: extractions.length,
+          stored: stored.length,
+          updated: counts.updated,
+          kept: counts.kept,
+          protected: counts.protected,
+          duplicates: counts.duplicate,
+          failed: counts.failed,
+          ignored: ignoredCount
+        }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
     }
 
     // Mark source as processed
@@ -357,6 +349,12 @@ ${att.extracted_data ? JSON.stringify(att.extracted_data, null, 2) : '(aucune do
         success: true,
         extracted: extractions.length,
         stored: stored.length,
+        updated: counts.updated,
+        kept: counts.kept,
+        protected: counts.protected,
+        duplicates: counts.duplicate,
+        failed: counts.failed,
+        ignored: ignoredCount,
         knowledge: stored
       }),
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -365,8 +363,9 @@ ${att.extracted_data ? JSON.stringify(att.extracted_data, null, 2) : '(aucune do
   } catch (error) {
     console.error("Learning error:", error);
     return new Response(
-      JSON.stringify({ error: error instanceof Error ? error.message : "Erreur d'apprentissage" }),
+      JSON.stringify({ success: false, error: error instanceof Error ? error.message : "Erreur d'apprentissage" }),
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }
-});
+};
+if (Deno.env.get("LEARNED_KNOWLEDGE_DISABLE_SERVE") !== "1") serve(learnFromContentHandler);
