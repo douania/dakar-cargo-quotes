@@ -59,6 +59,8 @@ export async function captureEngine(handler: Handler, options: {
   zoneError?: boolean;
   /** Synthetic rows for extra read-only tables. */
   tables?: Record<string, FixtureRow[]>;
+  /** Synthetic answer of the consultative history service. */
+  historicalLines?: FixtureRow[];
 } = {}) {
   const originalFetch = globalThis.fetch;
   const keys = [
@@ -86,7 +88,8 @@ export async function captureEngine(handler: Handler, options: {
       return Response.json(true);
     }
     if (url.pathname === "/functions/v1/suggest-historical-lines") {
-      return Response.json({ suggested_lines: [], based_on_quotations: 0 });
+      const lines = options.historicalLines ?? [];
+      return Response.json({ suggested_lines: lines, based_on_quotations: lines.length });
     }
     if (url.pathname === "/rest/v1/runtime_events" && method === "POST") {
       return Response.json([]);

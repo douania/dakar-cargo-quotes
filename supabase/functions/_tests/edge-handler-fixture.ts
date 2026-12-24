@@ -2,11 +2,13 @@
  * Charge une Edge Function telle quelle et appelle son handler, sans ouvrir de port.
  * Base PostgREST, Auth et Storage synthétiques : toute autre requête réseau échoue.
  */
+import process from "node:process";
+
 export const HOST = "https://edge-fixture.invalid";
 export const USER_ID = "11111111-1111-4111-8111-111111111111";
 export type Row = Record<string, unknown>;
 export type EdgeHandler = (request: Request) => Promise<Response>;
-export interface Call { method: string; path: string; params: URLSearchParams; body: unknown; bytes: Uint8Array }
+export interface Call { method: string; path: string; params: URLSearchParams; body: unknown; bytes: Uint8Array; authorization: string | null }
 
 const ENV: Record<string, string> = {
   SUPABASE_URL: HOST, SUPABASE_ANON_KEY: "synthetic", SUPABASE_SERVICE_ROLE_KEY: "synthetic",
@@ -24,6 +26,43 @@ async function withEnv<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Hors Windows, ExcelJS lit `umask` au chargement : Deno le refuse sans --allow-sys, que la CI
+ * n'accorde pas. Valeur neutre le temps de l'import, toujours restaurée. */
+async function withNeutralUmask<T>(run: () => Promise<T>): Promise<T> {
+  const umask = process.umask;
+  process.umask = (() => 0o022) as typeof process.umask;
+  try { return await run(); } finally { process.umask = umask; }
+}
+
+/**
+ * Exécute `run` en consignant toute tentative de sortie réseau (fetch signalé par `forbid`, WebSocket,
+ * connexion Deno), puis échoue s'il y en a eu une, même si le code appelant a intercepté l'erreur.
+ * Limites : une tentative différée après la réponse, ou passant par `node:net`, n'est pas vue ;
+ * elle reste bloquée par l'absence de permission réseau.
+ */
+export async function withoutExternalAttempts<T>(
+  run: (forbid: (target: string) => never) => Promise<T>,
+): Promise<T> {
+  const attempts: string[] = [];
+  const forbid = (target: string): never => {
+    attempts.push(target);
+    throw new Error(`Requête externe interdite : ${target}`);
+  };
+  const runtime = Deno as unknown as Record<string, unknown>, names = ["connect", "connectTls"];
+  const saved = names.map((name) => runtime[name]), socket = globalThis.WebSocket;
+  names.forEach((name) => { runtime[name] = (options: { hostname?: string }) => forbid(`${name} ${options?.hostname}`); });
+  globalThis.WebSocket = class { constructor(url: string | URL) { forbid(`WebSocket ${url}`); } } as unknown as typeof WebSocket;
+  let result: T;
+  try {
+    result = await run(forbid);
+  } finally {
+    names.forEach((name, i) => { runtime[name] = saved[i]; });
+    globalThis.WebSocket = socket;
+  }
+  if (attempts.length) throw new Error(`Tentative externe interdite : ${attempts.join(", ")}`);
+  return result;
+}
+
 /** `load` est un import littéral, requis par Deno pour préparer les modules npm.
  * Intercepte `Deno.serve` ainsi que le `serve` historique de std@0.177 (`Deno.listen` + `serveHttp`). */
 export async function loadHandler(load: () => Promise<unknown>): Promise<EdgeHandler> {
@@ -37,7 +76,7 @@ export async function loadHandler(load: () => Promise<unknown>): Promise<EdgeHan
     accept: () => new Promise((resolve) => { deliver = resolve; }),
     close() {},
   });
-  try { await withEnv(load); } finally {
+  try { await withNeutralUmask(() => withEnv(load)); } finally {
     runtime.serve = saved.serve;
     runtime.listen = saved.listen;
   }
@@ -84,15 +123,21 @@ export function matchesFilters(row: Row, params: URLSearchParams): boolean {
 export interface FixtureOptions {
   tables?: Record<string, Row[]>;
   authenticated?: boolean;
+  /** Réponse de `has_workspace_access` ; vrai par défaut, `unavailable` simule une panne. */
+  workspaceAccess?: boolean | "unavailable";
   /** Réponse particulière ; `undefined` laisse la base synthétique répondre. */
   intercept?: (call: Call, tables: Record<string, Row[]>) => Response | undefined;
   ai?: unknown;
 }
 
-export async function withEdgeFixture<T>(
-  options: FixtureOptions,
-  run: (state: { tables: Record<string, Row[]>; calls: Call[]; writes: () => Call[] }) => Promise<T>,
-): Promise<T> {
+type EdgeRun<T> = (state: { tables: Record<string, Row[]>; calls: Call[]; writes: () => Call[] }) => Promise<T>;
+
+/** Échoue aussi si le handler a tenté de joindre un hôte externe, même sans lever d'erreur. */
+export function withEdgeFixture<T>(options: FixtureOptions, run: EdgeRun<T>): Promise<T> {
+  return withoutExternalAttempts((forbid) => serveFixture(options, run, forbid));
+}
+
+async function serveFixture<T>(options: FixtureOptions, run: EdgeRun<T>, forbid: (target: string) => never): Promise<T> {
   const tables = structuredClone(options.tables ?? {}), calls: Call[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -100,18 +145,22 @@ export async function withEdgeFixture<T>(
     if (url.hostname === "ai.gateway.lovable.dev" && options.ai !== undefined) {
       return Response.json({ choices: [{ message: { content: JSON.stringify(options.ai) } }] });
     }
-    if (url.origin !== HOST) throw new Error(`Requête externe interdite : ${url.hostname}`);
+    if (url.origin !== HOST) forbid(url.hostname);
     const bytes = new Uint8Array(await request.arrayBuffer());
     let body: unknown = null;
     try { body = JSON.parse(new TextDecoder().decode(bytes)); } catch { /* contenu binaire */ }
-    const call: Call = { method: request.method, path: url.pathname, params: url.searchParams, body, bytes };
+    const call: Call = { method: request.method, path: url.pathname, params: url.searchParams, body, bytes, authorization: request.headers.get("authorization") };
     calls.push(call);
     if (url.pathname === "/auth/v1/user") {
       return options.authenticated === false
         ? Response.json({ message: "invalid" }, { status: 401 })
         : Response.json({ id: USER_ID, email: "operator@example.invalid", aud: "authenticated" });
     }
-    if (url.pathname.endsWith("/rpc/has_workspace_access")) return Response.json(true);
+    if (url.pathname.endsWith("/rpc/has_workspace_access")) {
+      return options.workspaceAccess === "unavailable"
+        ? Response.json({ message: "unavailable" }, { status: 500 })
+        : Response.json(options.workspaceAccess ?? true);
+    }
     const special = options.intercept?.(call, tables);
     if (special) return special;
     if (!url.pathname.startsWith("/rest/v1/") || url.pathname.includes("/rpc/")) {
@@ -147,10 +196,14 @@ export async function withEdgeFixture<T>(
     throw new Error(`Méthode non simulée : ${request.method}`);
   };
   try {
-    return await withEnv(() => run({
-      tables, calls,
-      writes: () => calls.filter((call) => call.method !== "GET" && !call.path.startsWith("/auth/")),
-    }));
+    return await withEnv(async () => {
+      const result = await run({
+        tables, calls,
+        writes: () => calls.filter((call) => call.method !== "GET" && !call.path.startsWith("/auth/")),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0)); // une requête non attendue reste consignée
+      return result;
+    });
   } finally { globalThis.fetch = originalFetch; }
 }
 
