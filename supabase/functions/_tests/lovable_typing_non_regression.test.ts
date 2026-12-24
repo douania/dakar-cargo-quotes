@@ -1,8 +1,13 @@
 /** Non-régression des six fonctions retouchées par le commit Lovable 3a0d485 (deux autres suites couvrent la recherche de tarif). */
 import { assert, assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import * as ExcelJS from "https://esm.sh/exceljs@4.4.0";
+import process from "node:process";
 import { HOST, loadHandler, post, type Row, USER_ID, withEdgeFixture } from "./edge-handler-fixture.ts";
 
+// Hors Windows, ExcelJS lit `umask` au chargement : Deno le refuse sans --allow-sys.
+// Valeur neutre le temps des imports ; la suite garde les permissions minimales de la CI.
+const umask = process.umask;
+process.umask = (() => 0o022) as typeof process.umask;
+const ExcelJS = await import("https://esm.sh/exceljs@4.4.0");
 const handlers = {
   "create-pad-v5-classification-candidate": await loadHandler(() => import("../create-pad-v5-classification-candidate/index.ts")),
   "data-admin": await loadHandler(() => import("../data-admin/index.ts")),
@@ -11,6 +16,7 @@ const handlers = {
   "generate-reply-draft": await loadHandler(() => import("../generate-reply-draft/index.ts")),
   "generate-scenario-quotation-version": await loadHandler(() => import("../generate-scenario-quotation-version/index.ts")),
 };
+process.umask = umask;
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 for (const [name, handler] of Object.entries(handlers)) {
