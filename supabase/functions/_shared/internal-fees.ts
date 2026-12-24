@@ -11,6 +11,8 @@
  * TVA SODATRA) et price-service-lines (sélection de source).
  */
 
+import { confirmedXofAmount } from "./billable-amount.ts";
+
 /** Clés de service portant des honoraires internes (soumis à la TVA SODATRA). */
 export const INTERNAL_FEE_SERVICE_KEYS: ReadonlySet<string> = new Set([
   "AGENCY",
@@ -53,27 +55,15 @@ export function collectFeeLineCodes(
 /** Forme minimale d'une ligne de chiffrage canonisée par run-pricing. */
 export interface InternalFeeLineLike {
   amount?: unknown;
+  currency?: unknown;
   source?: { type?: unknown } | null;
   canonical?: { origin_layer?: unknown; service_key?: unknown } | null;
 }
 
-function finiteAmount(value: unknown): number {
-  const amount = Number(value);
-  return Number.isFinite(amount) ? amount : 0;
-}
-
-function isToConfirm(line: InternalFeeLineLike): boolean {
-  return String(line?.source?.type ?? "")
-    .trim()
-    .split("+")[0]
-    .split(":")[0]
-    .toUpperCase() === "TO_CONFIRM";
-}
-
 /**
  * Somme des honoraires internes FERMES produits par la couche package
- * (`origin_layer = package_enrichment`). Les lignes TO_CONFIRM, nulles ou
- * négatives, et toute ligne d'une autre couche, sont ignorées : le moteur
+ * (`origin_layer = package_enrichment`). Les lignes TO_CONFIRM, nulles,
+ * négatives ou dans une autre devise que le franc CFA, et toute ligne d'une autre couche, sont ignorées : le moteur
  * compte déjà ses propres lignes dans `totals.honoraires`.
  */
 export function sumFirmInternalFeePackageLines(
@@ -85,8 +75,7 @@ export function sumFirmInternalFeePackageLines(
   for (const line of lines) {
     if (line?.canonical?.origin_layer !== "package_enrichment") continue;
     if (!isInternalFeeServiceKey(line?.canonical?.service_key, feeLineCodes)) continue;
-    if (isToConfirm(line)) continue;
-    const amount = finiteAmount(line?.amount);
+    const amount = confirmedXofAmount(line);
     if (amount > 0) total += amount;
   }
   return total;

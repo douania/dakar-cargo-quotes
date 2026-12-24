@@ -1,4 +1,5 @@
 import { isLocalTransportDebours } from "../_shared/local-transport-debours.ts";
+import { confirmedXofAmount } from "../_shared/billable-amount.ts";
 
 const SODATRA_VAT_RATE = 0.18;
 
@@ -43,17 +44,9 @@ function finiteAmount(value: unknown): number {
   return Number.isFinite(amount) ? amount : 0;
 }
 
-function normalizedSourceType(line: any): string {
-  return String(line?.source?.type || "")
-    .trim()
-    .split("+")[0]
-    .split(":")[0]
-    .toUpperCase();
-}
-
-function isFirmPositiveLine(line: any): boolean {
-  return normalizedSourceType(line) !== "TO_CONFIRM" &&
-    finiteAmount(line?.amount) > 0;
+// Lot 2.2 bis (T3) : une ligne dans une autre devise n'entre jamais dans un total en FCFA.
+function isFirmPositiveLine(line: unknown): boolean {
+  return confirmedXofAmount(line) > 0;
 }
 
 function sumLines(lines: unknown[], predicate: (line: any) => boolean): number {

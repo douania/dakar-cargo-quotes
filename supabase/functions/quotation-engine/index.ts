@@ -3,6 +3,7 @@ import { loadCustomsBasis, assertCustomsRequest, type CustomsBasisSnapshot } fro
 import { partialDestinationDdpEligible } from "../_shared/partial-destination-quote.ts";
 import { readOverridesFromFacts, resolveEffectiveServiceKeys } from "../_shared/service-scope.ts";
 import { knownHsTaxProfile, equivalentHsTaxation, type HsTaxEquivalence } from "../_shared/hs-tax-profile.ts";
+import { confirmedXofAmount, isTariffInForce, reserveForeignCurrencyLine, reserveLine, selectCurrentCarrierCharges, selectCurrentTariff } from "../_shared/billable-amount.ts";
 import { requireUser } from "../_shared/auth.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { createSupabaseClient } from "../_shared/supabase.ts";
@@ -449,6 +450,8 @@ interface QuotationRequest {
     currency: string;
     description?: string;
   }>;
+  // Lot 2.2 bis (T6) : code HS décidé par l'opérateur alors que le détail d'article est seulement documentaire.
+  hsCodeOperatorDecision?: boolean;
   
   // Client info
   clientCompany?: string;
@@ -569,7 +572,7 @@ function isTransitDestination(destination: string): boolean {
 
 interface MaliTransportCalculation {
   baseAmount: number;
-  fuelSurcharge: number;
+  fuelSurcharge: number | null;
   securitySurcharge: number;
   totalAmount: number;
   distanceKm: number;
@@ -630,19 +633,16 @@ async function fetchTransportFormula(
     .eq('is_active', true)
     .or(`container_type.eq.${normalizedType},container_type.eq.${normalizedType.slice(0, 2)}DV,container_type.eq.${normalizedType.slice(0, 2)}HC`);
   
-  if (data && data.length > 0) {
-    // Prefer exact match
-    const exact = data.find((d: any) => d.container_type === normalizedType);
-    return exact || data[0];
-  }
-  
-  return null;
+  // Lot 2.2 bis (T8) : formule en vigueur et non ambiguë, sinon le transport reste à confirmer.
+  const exact = (data || []).filter((d: any) => d.container_type === normalizedType);
+  return currentTariff(exact.length > 0 ? exact : data || [],
+    (d) => [d.base_rate_per_km, d.fixed_costs, d.fuel_reference_price].map((v) => v == null ? null : Number(v))).tariff;
 }
 
 async function fetchLatestFuelPrice(
   supabase: any,
   country: string
-): Promise<number> {
+): Promise<number | null> {
   const { data } = await supabase
     .from('fuel_price_tracking')
     .select('price_per_liter')
@@ -652,11 +652,12 @@ async function fetchLatestFuelPrice(
     .limit(1);
   
   if (data && data.length > 0) {
-    return parseFloat(data[0].price_per_liter);
+    const price = parseFloat(data[0].price_per_liter);
+    if (price > 0) return price;
   }
   
-  // Default prices
-  return country.toUpperCase() === 'MALI' ? 820 : 760;
+  // Lot 2.2 bis (T4) : aucun prix relevé ⇒ inconnu, jamais un prix codé en dur.
+  return null;
 }
 
 async function fetchActiveSecurityAlerts(
@@ -712,9 +713,11 @@ async function calculateMaliTransport(
   const baseAmount = (zone.distance_from_dakar_km * parseFloat(formula.base_rate_per_km)) + parseFloat(formula.fixed_costs || 0);
   
   // 4. Calculate fuel surcharge if current price > reference
-  const refFuelPrice = parseFloat(formula.fuel_reference_price) || 755;
+  // Lot 2.2 bis (T4) : sans prix de référence ou sans prix relevé, la surcharge est inconnue, pas nulle.
+  const refFuelPrice = parseFloat(formula.fuel_reference_price);
   const currentFuelPrice = await fetchLatestFuelPrice(supabase, 'MALI');
-  const fuelDelta = (currentFuelPrice - refFuelPrice) / refFuelPrice;
+  const fuelKnown = refFuelPrice > 0 && currentFuelPrice !== null;
+  const fuelDelta = fuelKnown ? (currentFuelPrice! - refFuelPrice) / refFuelPrice : 0;
   // Fuel represents ~40% of transport cost
   const fuelSurcharge = fuelDelta > 0 ? Math.round(baseAmount * fuelDelta * 0.4) : 0;
   
@@ -733,7 +736,7 @@ async function calculateMaliTransport(
   
   return {
     baseAmount: Math.round(baseAmount * quantity),
-    fuelSurcharge: fuelSurcharge * quantity,
+    fuelSurcharge: fuelKnown ? fuelSurcharge * quantity : null,
     securitySurcharge: securitySurcharge * quantity,
     totalAmount,
     distanceKm: zone.distance_from_dakar_km,
@@ -847,6 +850,20 @@ function determineTariffCategory(
 // FONCTIONS PRINCIPALES
 // =====================================================
 
+// STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, T8) : tarif en vigueur ou motif explicite.
+const currentTariff = (rows: any[], terms?: (row: any) => unknown) => selectCurrentTariff(rows, new Date().toISOString().slice(0, 10), terms);
+
+/** Poste connu mais sans montant applicable : visible, sans montant, jamais omis ni mis à zéro. */
+function unresolvedTariffLine(
+  line: Pick<QuotationLine, 'id' | 'bloc' | 'category' | 'description'> & Partial<QuotationLine>, code: string, reason: string,
+): QuotationLine {
+  return {
+    currency: 'FCFA', isEditable: true, ...line, amount: null,
+    source: { type: 'TO_CONFIRM', reference: code, confidence: 0 },
+    notes: `${reason} — montant à confirmer.`,
+  };
+}
+
 async function fetchOfficialTariffs(
   supabase: any,
   params: {
@@ -879,8 +896,9 @@ async function fetchOfficialTariffs(
   const { data, error } = await query;
   
   if (error) {
+    // Lot 2.2 bis (T5) : une lecture en échec n'est pas une grille vide.
     console.error('Erreur fetch tarifs officiels:', error);
-    return [];
+    throw new Error('TARIFF_READ_FAILED: port_tariffs');
   }
   
   return data || [];
@@ -910,7 +928,7 @@ async function fetchCarrierCharges(
   
   if (error) {
     console.error('Erreur fetch carrier charges:', error);
-    return [];
+    throw new Error('TARIFF_READ_FAILED: carrier_billing_templates');
   }
   
   return data || [];
@@ -1120,7 +1138,7 @@ async function fetchBorderClearingRates(
   
   if (error) {
     console.error('Erreur fetch border clearing rates:', error);
-    return [];
+    throw new Error('TARIFF_READ_FAILED: border_clearing_rates');
   }
   
   return data || [];
@@ -1145,7 +1163,7 @@ async function fetchDestinationTerminalRates(
   
   if (error) {
     console.error('Erreur fetch destination terminal rates:', error);
-    return [];
+    throw new Error('TARIFF_READ_FAILED: destination_terminal_rates');
   }
   
   return data || [];
@@ -1336,7 +1354,9 @@ function isScenarioServicesOnly(request: QuotationRequest): boolean {
 export async function generateQuotationLines(
   supabase: any,
   request: QuotationRequest,
-  customsBasis: CustomsBasisSnapshot | null = null
+  customsBasis: CustomsBasisSnapshot | null = null,
+  /** Lot 2.2 bis (T4) : la valeur 1 posée par le handler remplace une valeur inconnue. */
+  cargoValueUnknown = false
 ): Promise<{ lines: QuotationLine[]; warnings: string[]; dutyBreakdown: any[]; cargoValueFCFA: number | null }> {
   const lines: QuotationLine[] = [];
   const warnings: string[] = [];
@@ -1389,9 +1409,16 @@ export async function generateQuotationLines(
   // LCL fix: never create phantom containers when none are specified
   const containers: ContainerInfo[] = request.containers?.length 
     ? request.containers 
-    : request.containerType 
-      ? [{ type: request.containerType, quantity: request.containerCount || 1 }]
+    : request.containerType && Number(request.containerCount) > 0
+      ? [{ type: request.containerType, quantity: Number(request.containerCount) }]
       : [];
+  if (!containers.length && request.containerType) {
+    // Lot 2.2 bis (T2) : nombre de conteneurs inconnu, jamais supposé égal à 1.
+    lines.push(unresolvedTariffLine({
+      id: 'container_quantity_missing', bloc: 'operationnel', category: 'Conteneurs',
+      description: `Prestations par conteneur ${request.containerType}`, containerType: request.containerType,
+    }, 'CONTAINER_QUANTITY_MISSING', 'Nombre de conteneurs non renseigné'));
+  }
   
   // Total weight from request
   const totalWeightTonnes = request.cargoWeight || request.weightTonnes || 0;
@@ -1538,9 +1565,13 @@ export async function generateQuotationLines(
 
     // Relevage for transit
     if (isTransit) {
-      const relevageTariff = dpwAdditionalTariffs.find(t => 
+      const { tariff: relevageTariff, reason: relevageReason } = currentTariff(dpwAdditionalTariffs.filter(t =>
         t.category === 'RELEVAGE' && t.cargo_type === cargoType
-      );
+      ));
+      if (relevageReason) {
+        lines.push(unresolvedTariffLine({ id: `relevage_${container.type.toLowerCase()}_${lines.length}`, bloc: 'operationnel',
+          category: 'Terminal (DPW)', description: `Relevage ${container.type}`, containerType: container.type }, 'TARIFF_NOT_APPLICABLE', relevageReason));
+      }
       if (relevageTariff) {
         lines.push({
           id: `relevage_${container.type.toLowerCase()}_${lines.length}`,
@@ -1561,9 +1592,13 @@ export async function generateQuotationLines(
     }
     
     // PAD Redevance Variable
-    const redevanceTariff = padTariffs.find(t => 
+    const { tariff: redevanceTariff, reason: redevanceReason } = currentTariff(padTariffs.filter(t =>
       t.category === 'REDEVANCE_VARIABLE' && t.cargo_type === cargoType
-    );
+    ));
+    if (redevanceReason) {
+      lines.push(unresolvedTariffLine({ id: `redevance_${container.type.toLowerCase()}_${lines.length}`, bloc: 'operationnel',
+        category: 'Port (PAD)', description: `Redevance Variable ${container.type}`, containerType: container.type }, 'TARIFF_NOT_APPLICABLE', redevanceReason));
+    }
     if (redevanceTariff) {
       lines.push({
         id: `redevance_${container.type.toLowerCase()}_${lines.length}`,
@@ -1583,15 +1618,19 @@ export async function generateQuotationLines(
     }
     
     // Port Tax
-    const portTaxTariff = padTariffs.find(t => 
+    const portTaxRows = padTariffs.filter(t =>
       t.category === 'PORT_TAX' && t.cargo_type === cargoType
     );
+    if (portTaxRows.length > 0 && effectiveOperationType === 'IMPORT') {
+      warnings.push(BLOCKED_PORT_TAX_IMPORT_WARNING);
+      continue;
+    }
+    const { tariff: portTaxTariff, reason: portTaxReason } = currentTariff(portTaxRows);
+    if (portTaxReason) {
+      lines.push(unresolvedTariffLine({ id: `port_tax_${container.type.toLowerCase()}_${lines.length}`, bloc: 'operationnel',
+        category: 'Port (PAD)', description: `Port Tax ${container.type}`, containerType: container.type }, 'TARIFF_NOT_APPLICABLE', portTaxReason));
+    }
     if (portTaxTariff) {
-      if (effectiveOperationType === 'IMPORT') {
-        warnings.push(BLOCKED_PORT_TAX_IMPORT_WARNING);
-        continue;
-      }
-
       lines.push({
         id: `port_tax_${container.type.toLowerCase()}_${lines.length}`,
         bloc: 'operationnel',
@@ -1615,7 +1654,14 @@ export async function generateQuotationLines(
   // =====================================================
   
   if (carrierCharges.length > 0) {
-    for (const charge of carrierCharges) {
+    // Lot 2.2 bis (T8) : par frais, seule la version en vigueur compte, une seule fois.
+    for (const { charge, reason } of selectCurrentCarrierCharges(carrierCharges, new Date().toISOString().slice(0, 10))) {
+      if (reason && !isAmbiguousCarrierPortCharge(charge)) {
+        lines.push(unresolvedTariffLine({ id: `carrier_${String(charge.charge_code || 'unknown').toLowerCase()}_to_confirm_${lines.length}`,
+          bloc: 'operationnel', category: 'Compagnie Maritime', description: charge.charge_name || charge.charge_code || 'Carrier charge to confirm',
+          currency: charge.currency ?? 'XOF' }, 'TARIFF_NOT_APPLICABLE', reason));
+        continue;
+      }
       if (isAmbiguousCarrierPortCharge(charge)) {
         // STRUCTURAL_PATCH_ALLOWED: block ambiguous carrier port labels from auto-counting beside PAD_DROIT_PASSAGE.
         const blockMessage = [
@@ -1632,7 +1678,7 @@ export async function generateQuotationLines(
           category: 'Compagnie Maritime',
           description: charge.charge_name || charge.charge_code || 'Carrier charge to confirm',
           amount: null,
-          currency: charge.currency || 'XOF',
+          currency: charge.currency ?? 'XOF',
           source: {
             type: 'TO_CONFIRM',
             reference: blockMessage,
@@ -1670,7 +1716,7 @@ export async function generateQuotationLines(
           category: 'Compagnie Maritime',
           description: charge.charge_name || charge.charge_code || 'Carrier charge to confirm',
           amount: null,
-          currency: charge.currency || 'XOF',
+          currency: charge.currency ?? 'XOF',
           source: {
             type: 'TO_CONFIRM',
             reference: safety.note,
@@ -1692,7 +1738,7 @@ export async function generateQuotationLines(
           category: 'Compagnie Maritime',
           description: charge.charge_name,
           amount: amount,
-          currency: charge.currency || 'XOF',
+          currency: charge.currency ?? 'XOF',
           source: {
             type: 'OFFICIAL',
             reference: `${charge.carrier} - ${charge.notes || 'Carrier Billing Template'}`,
@@ -1740,7 +1786,12 @@ export async function generateQuotationLines(
           });
           
           // Fuel surcharge if applicable
-          if (maliTransport.fuelSurcharge > 0) {
+          if (maliTransport.fuelSurcharge === null) {
+            lines.push(unresolvedTariffLine({
+              id: `fuel_surcharge_mali_${container.type.toLowerCase()}_${lines.length}`, bloc: 'operationnel', category: 'Transport Mali',
+              description: `Surcharge Carburant Mali ${container.type}`, containerType: container.type,
+            }, 'FUEL_PRICE_UNKNOWN', 'Prix du carburant actuel ou de référence non renseigné'));
+          } else if (maliTransport.fuelSurcharge > 0) {
             lines.push({
               id: `fuel_surcharge_mali_${container.type.toLowerCase()}_${lines.length}`,
               bloc: 'operationnel',
@@ -1893,7 +1944,7 @@ export async function generateQuotationLines(
             description: `Transport ${container.type} → ${localTransport.canonicalDestination}${weightRuleSuffix}`,
             ...(localTransport.weight.note ? { notes: localTransport.weight.note } : {}),
             amount: localTransport.amount * container.quantity,
-            currency: localTransport.currency || 'FCFA',
+            currency: localTransport.rate.rate_currency ?? localTransport.currency,
             containerType: container.type,
             source: {
               type: 'OFFICIAL' as const,
@@ -1954,23 +2005,32 @@ export async function generateQuotationLines(
   // =====================================================
   
   if (transitCountry === 'MALI' && borderRates.length > 0) {
-    for (const rate of borderRates) {
+    for (const code of new Set(borderRates.map((r) => r.charge_code))) {
+      const versions = borderRates.filter((r) => r.charge_code === code);
+      const { tariff, reason } = currentTariff(versions, (r) => [r.amount_20ft, r.amount_40ft].map((v) => v == null ? null : Number(v)));
+      const rate = tariff ?? versions[0];
       let amount = 0;
+      let unresolved = reason;
       
-      for (const container of containers) {
+      for (const container of tariff ? containers : []) {
         const is40 = container.type.toUpperCase().includes('40');
-        const rateAmount = is40 ? (rate.amount_40ft || rate.amount_20ft) : rate.amount_20ft;
-        amount += rateAmount * container.quantity;
+        // Lot 2.2 bis (T4) : le prix 20' n'est jamais servi à la place d'un prix 40' inconnu.
+        const rateAmount = is40 ? rate.amount_40ft : rate.amount_20ft;
+        if (rateAmount == null) unresolved = `Tarif ${is40 ? "40'" : "20'"} non renseigné`;
+        else amount += Number(rateAmount) * container.quantity;
       }
       
-      if (amount > 0) {
+      if (unresolved) {
+        lines.push(unresolvedTariffLine({ id: `border_${rate.charge_code.toLowerCase()}_${lines.length}`, bloc: 'border',
+          category: 'Frontière Mali', description: rate.charge_name, currency: rate.currency ?? 'XOF' }, 'TARIFF_NOT_APPLICABLE', unresolved));
+      } else if (amount > 0) {
         lines.push({
           id: `border_${rate.charge_code.toLowerCase()}_${lines.length}`,
           bloc: 'border',
           category: 'Frontière Mali',
           description: rate.charge_name,
           amount: amount,
-          currency: rate.currency || 'XOF',
+          currency: rate.currency ?? 'XOF',
           source: {
             type: 'OFFICIAL',
             reference: rate.source_document || 'Border Clearing Rates',
@@ -1988,42 +2048,39 @@ export async function generateQuotationLines(
   // =====================================================
   
   if (transitCountry === 'MALI' && terminalRates.length > 0) {
-    for (const rate of terminalRates) {
+    const terminalKey = (r: any) => `${r.terminal_name}|${r.charge_code}`;
+    for (const key of new Set(terminalRates.map(terminalKey))) {
+      const versions = terminalRates.filter((r) => terminalKey(r) === key);
+      const { tariff, reason } = currentTariff(versions, (r) =>
+        [r.calculation_method, r.rate_per_tonne, r.rate_per_truck, r.rate_fixed, r.rate_per_cnt].map((v) => v == null ? null : String(v)));
+      const rate = tariff ?? versions[0];
       let amount = 0;
+      let unresolved = reason;
+      const totalCnt = containers.reduce((s, c) => s + c.quantity, 0);
+      const apply = (unitRate: unknown, quantity: number) => {
+        if (unitRate == null) unresolved ??= 'Tarif sans montant renseigné';
+        else amount = Number(unitRate) * quantity;
+      };
       
       switch (rate.calculation_method) {
-        case 'PER_TONNE':
-          if (rate.rate_per_tonne && totalWeightTonnes > 0) {
-            amount = rate.rate_per_tonne * totalWeightTonnes;
-          }
-          break;
-        case 'PER_TRUCK':
-          if (rate.rate_per_truck) {
-            const truckCount = containers.reduce((s, c) => s + c.quantity, 0);
-            amount = rate.rate_per_truck * truckCount;
-          }
-          break;
-        case 'FIXED':
-          if (rate.rate_fixed) {
-            amount = rate.rate_fixed;
-          }
-          break;
-        case 'PER_CNT':
-          if (rate.rate_per_cnt) {
-            const totalCnt = containers.reduce((s, c) => s + c.quantity, 0);
-            amount = rate.rate_per_cnt * totalCnt;
-          }
-          break;
+        case 'PER_TONNE': apply(rate.rate_per_tonne, totalWeightTonnes); break;
+        case 'PER_TRUCK': apply(rate.rate_per_truck, totalCnt); break;
+        case 'FIXED': apply(rate.rate_fixed, 1); break;
+        case 'PER_CNT': apply(rate.rate_per_cnt, totalCnt); break;
+        default: unresolved ??= 'Méthode de calcul inconnue';
       }
       
-      if (amount > 0) {
+      if (unresolved) {
+        lines.push(unresolvedTariffLine({ id: `terminal_${rate.charge_code.toLowerCase()}_${lines.length}`, bloc: 'terminal',
+          category: 'Terminal Mali', description: rate.charge_name, currency: rate.currency ?? 'XOF' }, 'TARIFF_NOT_APPLICABLE', unresolved));
+      } else if (amount > 0) {
         lines.push({
           id: `terminal_${rate.charge_code.toLowerCase()}_${lines.length}`,
           bloc: 'terminal',
           category: 'Terminal Mali',
           description: rate.charge_name,
           amount: Math.round(amount),
-          currency: rate.currency || 'XOF',
+          currency: rate.currency ?? 'XOF',
           source: {
             type: 'OFFICIAL',
             reference: rate.source_document || 'Destination Terminal Rates',
@@ -2032,17 +2089,19 @@ export async function generateQuotationLines(
           notes: rate.notes,
           isEditable: true
         });
-      } else if (request.lotWeightStrict === true && rate.calculation_method === 'PER_TONNE' && rate.rate_per_tonne && !(totalWeightTonnes > 0)) {
-        // Multi-lot : sans poids propre au lot, la prestation à la tonne reste visible, sans montant.
+      } else if (rate.calculation_method === 'PER_TONNE' && rate.rate_per_tonne && !(totalWeightTonnes > 0)) {
+        // Sans poids (propre au lot en multi-lot), la prestation à la tonne reste visible, sans montant.
         lines.push({
           id: `terminal_${rate.charge_code.toLowerCase()}_${lines.length}`,
           bloc: 'terminal',
           category: 'Terminal Mali',
           description: rate.charge_name,
           amount: null,
-          currency: rate.currency || 'XOF',
-          source: { type: 'TO_CONFIRM', reference: 'POIDS_DU_LOT_INCONNU', confidence: 0 },
-          notes: 'Tarif à la tonne : poids propre du lot inconnu — montant à confirmer (aucun poids du dossier repris).',
+          currency: rate.currency ?? 'XOF',
+          source: { type: 'TO_CONFIRM', reference: request.lotWeightStrict === true ? 'POIDS_DU_LOT_INCONNU' : 'POIDS_INCONNU', confidence: 0 },
+          notes: request.lotWeightStrict === true
+            ? 'Tarif à la tonne : poids propre du lot inconnu — montant à confirmer (aucun poids du dossier repris).'
+            : 'Tarif à la tonne : poids inconnu — montant à confirmer.',
           isEditable: true
         });
       }
@@ -2110,7 +2169,20 @@ export async function generateQuotationLines(
       franchiseQuery = franchiseQuery.or(`container_type.is.null,container_type.ilike.%${is40 ? '40' : '20'}%`);
     }
     
-    const { data: franchiseData } = await franchiseQuery.limit(1);
+    // Lot 2.2 bis (T8) : franchise en vigueur et sans ambiguïté, plus la première ligne venue.
+    const { data: franchiseRows } = await franchiseQuery;
+    const franchiseDay = new Date().toISOString().slice(0, 10);
+    const inForceFranchises = (franchiseRows || []).filter((f: any) => isTariffInForce(f, franchiseDay));
+    const franchiseType = String(containerTypeForFranchise ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const sameType = inForceFranchises.filter((f: any) => String(f.container_type ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '') === franchiseType);
+    const specialEquipment = request.isReefer === true || resolveContainerProfile(containerTypeForFranchise)?.equipment === 'REEFER';
+    const sameCargo = inForceFranchises.filter((f: any) => f.cargo_type === franchiseCargoType);
+    const franchiseCandidates = franchiseType && sameType.length > 0 ? sameType
+      : !specialEquipment && sameCargo.length > 0 ? sameCargo : inForceFranchises;
+    const franchiseTerms = new Set(franchiseCandidates.map((f: any) => `${f.free_days}|${f.rate_per_day}|${f.rate_unit}`));
+    const franchiseData = franchiseTerms.size === 1 ? franchiseCandidates : [];
+    const franchiseIssue = franchiseTerms.size > 1 ? 'Plusieurs franchises différentes en vigueur'
+      : franchiseRows?.length ? 'Franchise enregistrée hors période de validité' : null;
     
     // Fetch holidays in the next 30 days
     const today = new Date();
@@ -2166,7 +2238,7 @@ export async function generateQuotationLines(
           stay_information: stayInfo,
           notes: stayInformationText(stayInfo), isEditable: true });
       }
-    } else if (franchiseData && franchiseData.length > 0) {
+    } else if (franchiseData.length > 0) {
       const franchise = franchiseData[0];
       lines.push({
         id: 'warehouse_franchise',
@@ -2193,10 +2265,10 @@ export async function generateQuotationLines(
         currency: 'FCFA',
         source: {
           type: 'TO_CONFIRM',
-          reference: 'Aucune donnée de franchise en base',
+          reference: franchiseIssue ?? 'Aucune donnée de franchise en base',
           confidence: 0
         },
-        notes: `Aucune règle de franchise trouvée pour ${franchiseCargoType} — confirmation requise${holidayNote}`,
+        notes: `${franchiseIssue ?? 'Aucune règle de franchise trouvée'} pour ${franchiseCargoType} — confirmation requise${holidayNote}`,
         isEditable: true
       });
     }
@@ -2236,7 +2308,13 @@ export async function generateQuotationLines(
         .order('carrier', { ascending: true })
         .limit(100);
 
-      demSelection = selectDemurrageRate(demurrageData, detectedCarrier, equipment.containerType);
+      // Lot 2.2 bis (T8) : hors scénario (qui contrôle déjà les dates), un barème périmé ou futur n'est pas proposé.
+      const demurrageDay = new Date().toISOString().slice(0, 10);
+      const usable = servicesOnly ? demurrageData : (demurrageData || []).filter((r: any) => isTariffInForce(r, demurrageDay));
+      demSelection = selectDemurrageRate(usable, detectedCarrier, equipment.containerType);
+      if (!demSelection.row && demurrageData?.length && selectDemurrageRate(demurrageData, detectedCarrier, equipment.containerType).row) {
+        demSelection = { ...demSelection, reason: `Barème de surestaries ${detectedCarrier} / ${equipment.containerType} hors période de validité` };
+      }
     }
 
     if (demSelection.row) {
@@ -2439,11 +2517,61 @@ export async function generateQuotationLines(
       let cafDistribution: number[] = [];
       let distributionMethod: 'proportional' | 'equal' = 'equal';
       
+      const digits = (value: unknown) => String(value ?? '').replace(/\D/g, '');
+      const tariffCode = (rows: any[] | null) => digits(rows?.[0]?.code_normalized ?? rows?.[0]?.code);
+
+      // HS-NORMALIZATION Phase A: exact match first, then SH6 unique-candidate fallback (no arbitrary
+      // first-match). Same resolution for the general codes and for the detailed articles.
+      const resolveHsRows = async (hsCode: string): Promise<any[] | null> => {
+        const normalized = digits(hsCode);
+        if (!normalized) return null;
+        const { data: exactMatch, error: exactError } = await supabase
+          .from('hs_codes')
+          .select('*')
+          .or(`code.eq.${hsCode},code_normalized.eq.${normalized}`)
+          .limit(1);
+        if (exactError) throw new Error(`TARIFF_READ_FAILED: hs_codes (${exactError.message})`);
+        if (exactMatch && exactMatch.length > 0) return exactMatch;
+        if (normalized.length < 6 || normalized.length >= 10) return null;
+        const { data: sh6Matches, count: sh6Count, error: sh6Error } = await supabase
+          .from('hs_codes')
+          .select('*', { count: 'exact' })
+          .like('code_normalized', `${normalized.substring(0, 6)}%`)
+          .limit(2);
+        if (sh6Error) throw new Error(`TARIFF_READ_FAILED: hs_codes (${sh6Error.message})`);
+        // Single SH6 candidate → resolution only if every digit available on both sides agrees: 11111199
+        // never takes the rate of 1111111111. Several, none or contradictory → missingCodes (B4/T6).
+        const candidate = sh6Matches && sh6Count === 1 ? tariffCode(sh6Matches) : '';
+        return candidate && (candidate.startsWith(normalized) || normalized.startsWith(candidate)) ? sh6Matches : null;
+      };
+
+      // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, B4/T6) : dès le premier article
+      // détaillé, son code doit désigner la même ligne du barème qu'un code chiffré. Un code absent,
+      // différent ou ambigu laisse l'article hors du calcul, donc le total sans montant.
+      const matchedCodes = new Map<number, string>();
+      const uncodedArticles: NonNullable<QuotationRequest['articlesDetail']> = [];
+      const details = customsBasis ? [] : request.articlesDetail ?? [];
+      let documentaryCodeNote = '';
+      for (const [index, art] of details.entries()) {
+        const code = digits(art.hs_code);
+        let match = code ? hsCodes.find((h) => digits(h) === code) : undefined;
+        const articleTariff = code && !match ? tariffCode(await resolveHsRows(code)) : '';
+        if (articleTariff) {
+          for (const h of hsCodes) if (tariffCode(await resolveHsRows(h)) === articleTariff) { match = h; break; }
+        }
+        // Une décision humaine sur le code du seul article l'emporte sur le document, et reste visible.
+        if (!match && code && request.hsCodeOperatorDecision === true && details.length === 1 && hsCodes.length === 1) {
+          match = hsCodes[0];
+          documentaryCodeNote = `. Code HS retenu par décision de l'opérateur ; le document indique ${art.hs_code}`;
+        }
+        if (match) matchedCodes.set(index, digits(match)); else uncodedArticles.push(art);
+      }
+
       if (request.articlesDetail && request.articlesDetail.length >= 2) {
         // Build a map of HS code → EXW value from articlesDetail (M3.4.1: converted to FCFA)
         const detailMap = new Map<string, number>();
-        for (const art of request.articlesDetail) {
-          const normKey = art.hs_code.replace(/\D/g, '');
+        for (const [index, art] of request.articlesDetail.entries()) {
+          const normKey = matchedCodes.get(index) ?? digits(art.hs_code);
           const valueFCFA = await convertArticleValueToFCFA(art.value, art.currency);
           detailMap.set(normKey, (detailMap.get(normKey) || 0) + valueFCFA);
         }
@@ -2469,7 +2597,7 @@ export async function generateQuotationLines(
             for (let i = 0; i < hsCodes.length; i++) {
               const hsNorm = hsCodes[i].replace(/\D/g, '');
               const exwValue = detailMap.get(hsNorm) || 0;
-              if (i === hsCodes.length - 1) {
+              if (i === hsCodes.length - 1 && uncodedArticles.length === 0) {
                 cafDistribution.push(caf.cafValue - distributedSum);
               } else {
                 const ratio = exwValue / totalEXW;
@@ -2510,7 +2638,8 @@ export async function generateQuotationLines(
           .eq("is_active", true)
           .maybeSingle();
 
-        if (regimeErr) console.error("[regime] load failed:", regimeErr.message);
+        // Lot 2.2 bis (T5) : une lecture en échec n'est pas un régime sans exonération.
+        if (regimeErr) throw new Error(`TARIFF_READ_FAILED: customs_regimes (${regimeErr.message})`);
 
         if (regime) {
           regimeEvidence = regime;
@@ -2530,16 +2659,21 @@ export async function generateQuotationLines(
       }
 
       // PROMAD rate — loaded once before article loop
+      // Lot 2.2 bis (T4) : taux absent, invalide ou hors période = inconnu, distinct d'un vrai taux nul.
       let promadRate = 0;
+      let promadUnknown = true;
       {
-        const { data: promadRow } = await supabase
+        const { data: promadRow, error: promadError } = await supabase
           .from('tax_rates')
-          .select('rate')
+          .select('rate, effective_date')
           .eq('code', 'PROMAD')
           .eq('is_active', true)
           .maybeSingle();
-        if (promadRow) promadRate = parseFloat(promadRow.rate) || 0;
+        if (promadError) throw new Error(`TARIFF_READ_FAILED: tax_rates (${promadError.message})`);
+        const rate = promadRow?.rate == null ? NaN : Number(promadRow.rate);
+        if (Number.isFinite(rate) && isTariffInForce(promadRow, new Date().toISOString().slice(0, 10))) { promadRate = rate; promadUnknown = false; }
       }
+      let promadMissing = false;
 
       let hsEstimateScopeAllowed = false;
       if (request.hsEstimate?.enabled && request.hsEstimate.caseId && request.transportMode === 'aerien' &&
@@ -2562,7 +2696,6 @@ export async function generateQuotationLines(
         const cafForArticle = cafDistribution[idx];
         const hsNormalized = currentHsCode.replace(/\D/g, '');
 
-        // HS-NORMALIZATION Phase A: exact match first, then SH6 unique-candidate fallback
         // STRUCTURAL_PATCH_ALLOWED — see docs/MASTER_CONTEXT.md
         let hsData: any[] | null = null;
 
@@ -2571,31 +2704,7 @@ export async function generateQuotationLines(
           if (evidence.eligible === true) { hsEquivalence = evidence as HsTaxEquivalence; hsData = [evidence.common_profile]; }
           else hsData = [evidence.profile];
         } else if (!request.hsEstimate?.enabled) {
-        // 1. Exact match (original behavior)
-        const { data: exactMatch } = await supabase
-          .from('hs_codes')
-          .select('*')
-          .or(`code.eq.${currentHsCode},code_normalized.eq.${hsNormalized}`)
-          .limit(1);
-
-        if (exactMatch && exactMatch.length > 0) {
-          hsData = exactMatch;
-        } else if (hsNormalized.length >= 6 && hsNormalized.length < 10) {
-          // 2. Fallback SH6 — unique candidate only (no arbitrary first-match)
-          const sh6 = hsNormalized.substring(0, 6);
-          const { data: sh6Matches, count: sh6Count } = await supabase
-            .from('hs_codes')
-            .select('*', { count: 'exact' })
-            .like('code_normalized', `${sh6}%`)
-            .limit(2);
-
-          if (sh6Matches && sh6Count === 1) {
-            // Single SH6 candidate → reliable resolution
-            hsData = sh6Matches;
-          }
-          // If sh6Count > 1 or 0 → no resolution, stays in missingCodes (current behavior)
-        }
-
+          hsData = await resolveHsRows(currentHsCode);
         }
 
         // STRUCTURAL_PATCH_ALLOWED (GO 2026-10-15): compare sourced fiscal profiles,
@@ -2635,6 +2744,7 @@ export async function generateQuotationLines(
             hsNormalized.startsWith('30');
           // isPromadExemptByRegime already set at regime load level
           const promadExempt = isPromadExemptByProduct || isPromadExemptByRegime;
+          if (promadUnknown && !promadExempt) promadMissing = true;
           const promadAmount = Math.round(
             promadExempt ? 0 : cafForArticle * (promadRate / 100)
           );
@@ -2657,7 +2767,7 @@ export async function generateQuotationLines(
           totalAllDuties += articleDuties;
 
           // Find description from articlesDetail if available
-          const articleDesc = request.articlesDetail?.find(a => a.hs_code.replace(/\D/g, '') === hsNormalized)?.description;
+          const articleDesc = request.articlesDetail?.find((a, i) => (matchedCodes.get(i) ?? digits(a.hs_code)) === hsNormalized)?.description;
 
           const regimeNote = request.regimeCode && !regimeUnknown
             ? `Régime ${request.regimeCode}` : undefined;
@@ -2695,14 +2805,36 @@ export async function generateQuotationLines(
       }
 
       // Unknown article taxation makes the complete customs amount unknown, not a partial sum.
-      if (unknownTaxCodes.length) { dutyBreakdown.length = 0; totalAllDuties = 0; }
-      // Push single duties_total line with cumulated amount
-      if (dutyBreakdown.length > 0) {
-        const cafNote = distributionMethod === 'proportional'
+      if (unknownTaxCodes.length || cargoValueUnknown) { dutyBreakdown.length = 0; totalAllDuties = 0; }
+      // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, T6) : tout article ou taux
+      // manquant laisse le total douanier sans montant ; le sous-total connu reste une information.
+      const gaps = [
+        ...missingCodes.map((code) => `code HS ${code} non trouvé`),
+        ...unknownTaxCodes.map((code) => `fiscalité inconnue pour le code HS ${code}`),
+        ...uncodedArticles.map((art, i) => `article « ${art.description || `sans désignation ${i + 1}`} » sans code HS chiffré${art.hs_code ? ` (code ${art.hs_code} absent, ambigu ou différent du code retenu)` : ''}`),
+        ...(promadMissing ? ['taux PROMAD en vigueur inconnu'] : []),
+        ...(cargoValueUnknown ? ['valeur de la marchandise non renseignée'] : []),
+      ];
+      const missingArticlesNote = `Éléments manquants : ${gaps.join(' ; ')}.`;
+      if (gaps.length > 0 && dutyBreakdown.length > 0) {
+        lines.push({
+          id: 'duties_total',
+          bloc: 'debours',
+          category: 'Droits & Taxes',
+          description: `Droits et taxes incomplets (${dutyBreakdown.length} article${dutyBreakdown.length > 1 ? 's' : ''} calculé${dutyBreakdown.length > 1 ? 's' : ''})`,
+          amount: null,
+          currency: 'FCFA',
+          source: { type: 'TO_CONFIRM', reference: missingArticlesNote, confidence: 0, reserve_code: 'CUSTOMS_ARTICLES_MISSING', note: missingArticlesNote } as QuotationLine['source'],
+          notes: `${missingArticlesNote} Sous-total partiel des éléments connus : ${Math.round(totalAllDuties).toLocaleString('fr-FR')} FCFA, non retenu dans le total.`,
+          isEditable: true
+        });
+        warnings.push(`Droits et taxes incomplets : ${gaps.join(' ; ')}.`);
+      } else if (dutyBreakdown.length > 0) {
+        const cafNote = (distributionMethod === 'proportional'
           ? `Répartition proportionnelle aux valeurs EXW (${hsCodes.length} articles, total CAF: ${Math.round(caf.cafValue).toLocaleString()} FCFA, devise source: ${rawCurrency})`
           : hsCodes.length > 1
             ? `Répartition équitable CAF/${hsCodes.length} (valeurs EXW non disponibles, total: ${Math.round(caf.cafValue).toLocaleString()} FCFA, devise source: ${rawCurrency})`
-            : `Base CAF: ${Math.round(caf.cafValue).toLocaleString()} FCFA (devise source: ${rawCurrency})`;
+            : `Base CAF: ${Math.round(caf.cafValue).toLocaleString()} FCFA (devise source: ${rawCurrency})`) + documentaryCodeNote;
 
         lines.push({
           id: 'duties_total',
@@ -2714,12 +2846,17 @@ export async function generateQuotationLines(
           source: {
             ...(hsEquivalence?.eligible ? { firm_eligible: false, hs_tax_equivalence: hsEquivalence } : {}),
             type: 'CALCULATED',
-            reference: `TEC UEMOA — ${hsCodes.length} code(s) HS traité(s)${missingCodes.length > 0 ? `, ${missingCodes.length} non trouvé(s)` : ''}`,
-            confidence: missingCodes.length > 0 ? 0.7 : 0.95
+            reference: `TEC UEMOA — ${hsCodes.length} code(s) HS traité(s)`,
+            confidence: 0.95
           },
           notes: hsEquivalence?.eligible ? `${cafNote}. Classement HS à confirmer ; candidats ${hsEquivalence.candidate_codes.join(", ")}. Estimation non ferme par équivalence fiscale prouvée.` : cafNote,
           isEditable: true
         });
+        if (regimeUnknown) {
+          // Régime demandé mais introuvable : l'exonération est inconnue, le montant n'est qu'indicatif.
+          lines.push(reserveLine(lines.pop()!, 'CUSTOMS_REGIME_UNKNOWN',
+            `Régime douanier ${request.regimeCode} introuvable ou inactif : aucune exonération appliquée, montant indicatif exclu du total.`));
+        }
       } else {
         // All HS codes were missing
         lines.push({
@@ -2731,10 +2868,11 @@ export async function generateQuotationLines(
           currency: 'FCFA',
           source: {
             type: 'TO_CONFIRM',
-            reference: unknownTaxCodes.length ? `Fiscalité inconnue : ${unknownTaxCodes.join(", ")}` : `Code(s) HS ${request.hsCode} non trouvé(s)`,
-            confidence: 0
-          },
-          notes: 'Code(s) HS à vérifier pour calcul des droits',
+            reference: unknownTaxCodes.length ? `Fiscalité inconnue : ${unknownTaxCodes.join(", ")}` : missingCodes.length ? `Code(s) HS ${request.hsCode} non trouvé(s)` : 'Valeur marchandise non renseignée',
+            confidence: 0,
+            reserve_code: 'CUSTOMS_ARTICLES_MISSING', note: missingArticlesNote,
+          } as QuotationLine['source'],
+          notes: `${missingCodes.length || unknownTaxCodes.length ? 'Code(s) HS à vérifier pour calcul des droits. ' : ''}${missingArticlesNote}`,
           isEditable: true
         });
       }
@@ -2758,7 +2896,8 @@ export async function generateQuotationLines(
     }
   } // end if (!isTransit)
   
-  return { lines, warnings, dutyBreakdown, cargoValueFCFA };
+  // Lot 2.2 bis (T3) : aucune ligne en devise étrangère ne rejoint un total en FCFA.
+  return { lines: lines.map(reserveForeignCurrencyLine), warnings, dutyBreakdown, cargoValueFCFA };
 }
 
 // =====================================================
@@ -2800,12 +2939,13 @@ export async function handleRequest(req: Request): Promise<Response> {
           );
         }
         
+        const cargoValueUnknown = !servicesOnly && !customsBasis && !(Number(request.cargoValue) > 0);
         if (!servicesOnly && (!request.cargoValue || request.cargoValue <= 0)) {
           const isDDP = normalizedIncoterm === "DDP";
           request.cargoValue = 1;
           if (isDDP) {
             earlyWarnings.push(
-              "⚠️ CRITIQUE: Valeur marchandise absente en DDP — droits/taxes calculés sur 1 FCFA (NON FIABLE). Renseignez cargo.value."
+              "⚠️ CRITIQUE: Valeur marchandise absente en DDP — droits et taxes non calculés. Renseignez cargo.value."
             );
           } else {
             earlyWarnings.push("Valeur marchandise non spécifiée — calculs CAF/assurance approximatifs");
@@ -2813,7 +2953,7 @@ export async function handleRequest(req: Request): Promise<Response> {
         }
         
         // Générer les lignes de cotation
-        const { lines, warnings: engineWarnings, dutyBreakdown, cargoValueFCFA } = await generateQuotationLines(supabase, request, customsBasis);
+        const { lines, warnings: engineWarnings, dutyBreakdown, cargoValueFCFA } = await generateQuotationLines(supabase, request, customsBasis, cargoValueUnknown);
         const warnings = [...earlyWarnings, ...engineWarnings];
         
         // M3.1 — Fetch historical suggestions (non-blocking, consultative)
@@ -2826,14 +2966,17 @@ export async function handleRequest(req: Request): Promise<Response> {
 
         // Calculer les totaux
         const localTransportDeboursTtc = lines
-          .filter(l => isLocalTransportDebours(l) && l.amount)
-          .reduce((sum, line) => sum + (line.amount || 0), 0);
+          .filter(l => isLocalTransportDebours(l))
+          .reduce((sum, line) => sum + confirmedXofAmount(line), 0);
+        // Lot 2.2 bis (T3, T4) : seuls les montants confirmés en FCFA entrent dans les totaux.
+        const blocTotal = (bloc: QuotationLine['bloc']) => lines
+          .filter(l => l.bloc === bloc && !isLocalTransportDebours(l)).reduce((s, l) => s + confirmedXofAmount(l), 0);
         const totals = {
-          operationnel: lines.filter(l => l.bloc === 'operationnel' && !isLocalTransportDebours(l) && l.amount).reduce((s, l) => s + (l.amount || 0), 0),
-          honoraires: lines.filter(l => l.bloc === 'honoraires' && l.amount).reduce((s, l) => s + (l.amount || 0), 0),
-          debours: lines.filter(l => l.bloc === 'debours' && l.amount).reduce((s, l) => s + (l.amount || 0), 0),
-          border: lines.filter(l => l.bloc === 'border' && l.amount).reduce((s, l) => s + (l.amount || 0), 0),
-          terminal: lines.filter(l => l.bloc === 'terminal' && l.amount).reduce((s, l) => s + (l.amount || 0), 0),
+          operationnel: blocTotal('operationnel'),
+          honoraires: blocTotal('honoraires'),
+          debours: blocTotal('debours'),
+          border: blocTotal('border'),
+          terminal: blocTotal('terminal'),
           local_transport_debours_ttc: localTransportDeboursTtc,
           dap: 0,
           ddp: servicesOnly ? null : 0
@@ -2861,7 +3004,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             freightFCFA = request.freightAmount * rate;
           }
         }
-        const caf = servicesOnly ? null : customsBasis ? {cafValue:customsBasis.decision.caf_xof,method:'OPERATOR_VALIDATED_CAF'} : calculateCAF({
+        const caf = servicesOnly || cargoValueUnknown ? null : customsBasis ? {cafValue:customsBasis.decision.caf_xof,method:'OPERATOR_VALIDATED_CAF'} : calculateCAF({
           incoterm: normalizedIncoterm,
           invoiceValue: cargoValueFCFA || request.cargoValue!,
           freightAmount: freightFCFA,

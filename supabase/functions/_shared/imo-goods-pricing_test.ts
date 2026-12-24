@@ -126,10 +126,10 @@ const fixtureTables: Record<string, Record<string, unknown>[]> = {
     { ...tariffBase, id: "reefer", cargo_type: "REEFER", classification: "Conteneurs frigorifiques", amount: 170500, surcharge_percent: 0 },
   ],
   carrier_billing_templates: [
-    { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_BL", default_amount: 1000, charge_code: "DOC", charge_name: "Documentation" },
-    { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_CNT", default_amount: 50, charge_code: "DG", charge_name: "DG surcharge" },
+    { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_BL", default_amount: 1000, charge_code: "DOC", effective_date: "2024-01-01", charge_name: "Documentation" },
+    { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_CNT", default_amount: 50, charge_code: "DG", effective_date: "2024-01-01", charge_name: "DG surcharge" },
   ],
-  warehouse_franchise: [{ is_active: true, free_days: 10, rate_per_day: 100, rate_unit: "test", cargo_type: "FCL" }],
+  warehouse_franchise: [{ is_active: true, free_days: 10, rate_per_day: 100, rate_unit: "test", cargo_type: "FCL", effective_date: "2024-01-01" }],
 };
 function fakeDb() {
   const reads: string[] = [];

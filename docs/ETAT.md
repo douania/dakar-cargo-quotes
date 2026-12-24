@@ -4,9 +4,9 @@ Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Dernier commit vérifié sur `work` :** `4723a19`, local et GitHub, le 24/12
-  (lot 2.1, règles des IA). Dernier changement applicatif : `2ab4c03`.
-- **CI :** réussie sur `4723a19` (exécution 51592887197), constatée le 24/12.
+- **Dernier commit vérifié sur `work` :** `bcacaec`, local et GitHub, le 24/12
+  (lot 2.2, garanties et tests). Dernier changement applicatif : `2ab4c03`.
+- **CI :** réussie sur `bcacaec` (exécution 51601405507), constatée le 24/12.
   Synchronisation Lovable de ce commit constatée le même jour.
 - **Dernier déploiement Cloud :** 24/12 à 12:47 UTC, lot 1 bis : `data-admin`,
   `data-query`, `analyze-pricing-patterns`, `generate-reply-draft`.
@@ -16,19 +16,29 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
 - **Projet Lovable :** privé, non publié au 02/11 selon la roadmap ; non revérifié.
 
 ## GO actif
-- **Lot 2.2, garanties et tests, niveau 3 :** `docs/GARANTIES.md` et tests de
-  protection. Clôture d'Astra : PASS le 24/12. GO de publication donné le 24/12
-  pour 12 fichiers, sans déploiement. CI et synchronisation Lovable à vérifier.
-- Sans GO : code applicatif, dégel, base de données, déploiement, Cloud, tout
-  autre lot, dont la correction des 18 défauts.
+- **Lot 2.2 : clos**, publié le 24/12.
+- **Lot 2.2 bis, montants et calculs, niveau 3 :** T1 à T9 corrigés localement.
+  Contre-revues d'Astra du 24/12 : devises et unités acceptées ; réponse
+  tarifaire mal formée (B3) et codes douaniers (B4) corrigés une seconde fois,
+  tests et CI locale réussis. Confirmation d'Astra limitée à B3 et B4, puis GO de
+  publication distinct, en attente. Rien n'est commité ni déployé.
+- Sans GO : dégel, base de données, déploiement, Cloud, tout autre lot, dont
+  2.2 ter (F1 à F9).
 
 ## À trancher
 Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification, sauf mention :
-- **Correction des 18 défauts reproduits au lot 2.2** (`docs/GARANTIES.md`),
-  dont 5 critiques sur les montants : ordre et GO à décider. Les deux IA
-  proposent de les traiter avant le lot 2.3 : montants d'abord, puis décisions
-  humaines et mélange de clients. T7 demande une règle métier : quelles lignes
-  affichées entrent dans le total.
+- **Publication du lot 2.2 bis**, après contre-revue : toutes les fonctions qui
+  importent les modules partagés modifiés se déploient ensemble.
+- Barèmes sans date d'effet dans le Cloud : ils deviendront « à confirmer ».
+  Les compter avant publication demande un GO de lecture.
+- Tarif unitaire du catalogue dont l'unité diffère de celle de la règle du
+  service : il passera « à confirmer ». Nombre inconnu ; Astra recommande un
+  inventaire Cloud en lecture seule avant déploiement, sous GO spécifique.
+- Valeur en douane non détaillée par article : la répartition à parts égales
+  reste annoncée « calculée ». La garder, ou la passer « à confirmer » ?
+- `generate-response` : devise et montants inconnus mal présentés à l'IA dans
+  les brouillons. Correctif hors du lot 2.2 bis, GO à donner.
+- Lot 2.2 ter (F1 à F9, `docs/GARANTIES.md`) : prévu ensuite, sans GO.
 - 1 121 connaissances issues de l'IA : aucun traitement autorisé.
 - DTHC-4, conteneur spécial et dangereux : statut des sous-questions.
 - Seuil de poids par type de conteneur : source manquante.

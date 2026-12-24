@@ -28,6 +28,8 @@ import { loadAirHandling } from '../_shared/air-handling-store.ts';
 import { PACKAGE_SERVICE_DEFAULT_UNITS, readOverridesFromFacts, resolveEffectiveServiceKeys } from '../_shared/service-scope.ts';
 import { handleCors } from "../_shared/cors.ts";
 import { collectFeeLineCodes, isInternalFeeServiceKey } from "../_shared/internal-fees.ts";
+import { isXofCurrency, selectCurrentTariff } from "../_shared/billable-amount.ts";
+import { knownQuantity, multiplierFor as multiplier, unitFamily } from "../_shared/tariff-unit.ts";
 import {
   type FeeLineRow,
   type FeeRuleRow,
@@ -229,17 +231,33 @@ interface RateCardRow {
 // CTO-T3: COUNT depends on service_key
 // ═══════════════════════════════════════════════════════════════
 
-function computeQuantity(
+/**
+ * STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, T2). `quantity_unknown` : la
+ * quantité du dossier est inconnue. `quantity_used` vaut alors 1 pour un forfait seulement ; tout
+ * prix unitaire est refusé (`multiplier`), jamais multiplié par un 1 supposé.
+ */
+interface ComputedQuantity {
+  quantity_used: number | null; unit_used: string; rule_id: string | null; conversion_used?: string;
+  quantity_unknown?: true;
+  /** Base de la règle : dit quelle unité est réellement comptée (`_shared/tariff-unit.ts`). */
+  basis?: string;
+}
+
+function computeQuantity(serviceKey: string, rule: QuantityRule | undefined, ...context: [PricingContext, Map<string, number>, boolean, boolean]): ComputedQuantity {
+  return { basis: rule?.quantity_basis, ...computeRuleQuantity(serviceKey, rule, ...context) };
+}
+
+function computeRuleQuantity(
   serviceKey: string,
   rule: QuantityRule | undefined,
   ctx: PricingContext,
   evpConversions: Map<string, number>,
-  isAirMode: boolean = false,
-  isLCL: boolean = false,
-): { quantity_used: number | null; unit_used: string; rule_id: string | null; conversion_used?: string } {
+  isAirMode: boolean,
+  isLCL: boolean,
+): ComputedQuantity {
 
   if (!rule) {
-    // No rule found — use input quantity as-is
+    // No rule found — one service at a fixed price; the multiplier of a unit price stays unknown.
     return { quantity_used: 1, unit_used: "FORFAIT", rule_id: null, conversion_used: "no_rule" };
   }
 
@@ -255,12 +273,18 @@ function computeQuantity(
     };
   }
 
+  // Lot 2.2 bis (T2) : une seule quantité de conteneurs inconnue rend le nombre total inconnu.
+  if ((basis === "EVP" || basis === "COUNT") && !(isLCL && ["TRUCKING", "ON_CARRIAGE"].includes(serviceKey)) &&
+    ctx.containers.some((c) => !(Number(c.quantity) > 0))) {
+    return { quantity_used: 1, quantity_unknown: true, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_container_quantity" };
+  }
+
   if (basis === "EVP") {
     // Sum EVP factors for each container in cargo.containers
     if (ctx.containers.length === 0) {
-      return { quantity_used: 1, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_containers_default_1" };
+      return { quantity_used: 1, quantity_unknown: true, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_containers" };
     }
-    let totalEvp = 0;
+    let totalEvp = 0, unknownType = false;
     const details: string[] = [];
     for (const c of ctx.containers) {
       const key = normalizeContainerKey(c.type);
@@ -269,10 +293,13 @@ function computeQuantity(
         totalEvp += factor * c.quantity;
         details.push(`${c.quantity}×${key}(${factor})`);
       } else {
-        // Unknown container type — assume factor 1
-        totalEvp += c.quantity;
-        details.push(`${c.quantity}×${key}(?=1)`);
+        // Unknown container type — its EVP factor is unknown, never assumed to be 1.
+        unknownType = true;
+        details.push(`${c.quantity}×${key}(?)`);
       }
+    }
+    if (unknownType) {
+      return { quantity_used: 1, quantity_unknown: true, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: details.join("+") };
     }
     return {
       quantity_used: totalEvp,
@@ -294,19 +321,21 @@ function computeQuantity(
         return {
           quantity_used: tonnes,
           unit_used: "tonne",
+          basis: "TONNE", // le groupage est compté au poids, pas en conteneurs
           rule_id: rule.id,
           conversion_used: `lcl_weight_${weightKg}kg=${tonnes}t`,
         };
       }
       return {
         quantity_used: 1,
+        quantity_unknown: true,
         unit_used: "forfait",
         rule_id: rule.id,
-        conversion_used: "lcl_no_weight_forfait",
+        conversion_used: "lcl_missing_weight",
       };
     }
     if (ctx.containers.length === 0) {
-      return { quantity_used: 1, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_containers_default_1" };
+      return { quantity_used: 1, quantity_unknown: true, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_containers" };
     }
 
     // CTO-T3: TRUCKING counts containers ≥40' only
@@ -347,7 +376,7 @@ function computeQuantity(
       return { quantity_used: null, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "lot_weight_unknown_no_pricing" };
     }
     if (!weightKg || weightKg <= 0) {
-      return { quantity_used: 1, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_weight_default_1" };
+      return { quantity_used: 1, quantity_unknown: true, unit_used: rule.default_unit, rule_id: rule.id, conversion_used: "missing_weight" };
     }
     const tonnes = Math.ceil(weightKg / 1000);
     return {
@@ -436,11 +465,12 @@ function buildPricingContext(
   if (containersRaw && Array.isArray(containersRaw)) {
     const raw = containersRaw as Array<{ type: string; quantity: number }>;
     for (const c of raw) {
-      containers.push({ type: c.type, quantity: c.quantity || 1 });
+      // Lot 2.2 bis (T2) : quantité absente ou invalide = 0 (inconnue), jamais 1.
+      containers.push({ type: c.type, quantity: Number(c.quantity) > 0 ? Number(c.quantity) : 0 });
     }
     if (containers.length > 0) {
       containerType = normalizeContainerKey(containers[0].type);
-      containerCount = containers.reduce((sum, c) => sum + (c.quantity || 1), 0);
+      containerCount = containers.reduce((sum, c) => sum + c.quantity, 0);
     }
   }
 
@@ -677,11 +707,40 @@ function findLocalTransportRate(
 
   return {
     rate: resolution.amount,
-    currency: resolution.currency,
+    // T3 : devise du barème telle quelle ; renseignée mais vide, elle est réservée, jamais lue XOF.
+    currency: bestRate.rate_currency ?? resolution.currency,
     source: `local_transport_rate`,
     confidence: 0.90,
     explanation: `local_transport: dest=${bestRate.destination}, container=${bestRate.container_type}, provider=${bestRate.provider || "unknown"}, client_code=${bestRate.client_code ?? "generic"}, rate=${resolution.amount}, weight_rule=${resolution.weight.rule}${resolution.weight.note ? ` — ${resolution.weight.note}` : ""}`,
   };
+}
+
+/**
+ * Lot 2.2 bis (T2) : le barème est un prix par voyage. Tous les conteneurs du dossier sont chiffrés,
+ * comme dans quotation-engine : un seul conteneur sans barème, une seule quantité inconnue ou deux
+ * devises, et le transport entier reste à confirmer.
+ */
+function priceAllLocalTransport(
+  preloadedRates: LocalTransportRate[], serviceKey: string, pricingCtx: PricingContext,
+  isAirMode: boolean, isLCL: boolean, onUnresolved?: (message: string) => void,
+): (NonNullable<ReturnType<typeof findLocalTransportRate>> & { voyages: number }) | null {
+  const entries = pricingCtx.containers.length > 0 ? pricingCtx.containers
+    : pricingCtx.container_type && Number(pricingCtx.container_count) > 0
+      ? [{ type: pricingCtx.container_type, quantity: Number(pricingCtx.container_count) }] : [];
+  if (entries.length === 0) { onUnresolved?.("Nombre de conteneurs inconnu"); return null; }
+  let total = 0, voyages = 0, first: ReturnType<typeof findLocalTransportRate> = null;
+  const details: string[] = [];
+  for (const entry of entries) {
+    const quantity = Number(entry.quantity);
+    if (!Number.isInteger(quantity) || quantity <= 0) { onUnresolved?.(`Quantité inconnue pour ${entry.type}`); return null; }
+    const found = findLocalTransportRate(preloadedRates, serviceKey, { ...pricingCtx, container_type: entry.type }, isAirMode, isLCL, onUnresolved);
+    if (!found) return null;
+    // Deux devises non reconnues mais différentes ne s'additionnent pas.
+    if (first && (normalizeCurrency(first.currency) ?? first.currency) !== (normalizeCurrency(found.currency) ?? found.currency)) { onUnresolved?.("Barèmes de transport dans plusieurs devises"); return null; }
+    first ??= found; total += found.rate * quantity; voyages += quantity;
+    details.push(`${quantity}×${found.rate} (${found.explanation})`);
+  }
+  return { ...first!, rate: total, voyages, explanation: voyages === 1 ? first!.explanation : `${details.join(" + ")}, voyages=${voyages}` };
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -725,7 +784,7 @@ async function findPadExportPortChargesFallback(
   const today = new Date().toISOString().split("T")[0];
   const { data, error } = await serviceClient
     .from("port_tariffs")
-    .select("id, amount, unit, provider, category, operation_type, cargo_type, classification, effective_date, source_document, evidence_level")
+    .select("id, amount, unit, provider, category, operation_type, cargo_type, classification, effective_date, expiry_date, source_document, evidence_level")
     .eq("provider", "PAD")
     .eq("category", "DROIT_PASSAGE")
     .eq("operation_type", "EXPORT")
@@ -734,12 +793,12 @@ async function findPadExportPortChargesFallback(
     .eq("is_active", true)
     .in("evidence_level", ["official", "validated_internal"])
     .lte("effective_date", today)
-    .order("effective_date", { ascending: false })
-    .limit(1);
+    .order("effective_date", { ascending: false });
 
-  if (error || !data || data.length === 0) return null;
-
-  const row = data[0];
+  // Lot 2.2 bis (T8) : ni tarif expiré ou futur, ni choix arbitraire entre deux tarifs de même date.
+  const row = error ? null : selectCurrentTariff(data || [], today).tariff;
+  // T2 : seul un tarif exprimé à la tonne peut multiplier le tonnage.
+  if (!row || unitFamily(row.unit) !== "TON") return null;
   const unitPrice = Number(row.amount);
   if (!Number.isFinite(unitPrice) || unitPrice < 0) return null;
 
@@ -765,9 +824,19 @@ async function findPadExportPortChargesFallback(
 // Returns raw rate (no modifiers, no min_price) or null.
 // ═══════════════════════════════════════════════════════════════
 
+/**
+ * Lot 2.2 bis (T2) : la valeur d'une grille est un prix par unité, sauf au forfait. Le montant de la
+ * ligne est donc multiplié par la quantité connue ; quantité inconnue ⇒ aucun montant.
+ */
+function rateCardAmount(card: RateCardRow, computed: ComputedQuantity): number | null {
+  if (normalizeUnit(card.unit) === "FORFAIT") return card.value;
+  const quantity = multiplier(computed, card.unit);
+  return quantity === null ? null : Math.round(card.value * quantity);
+}
+
 async function resolveWithoutClientOverride(
   serviceKey: string,
-  computed: { quantity_used: number; unit_used: string; rule_id: string | null; conversion_used?: string },
+  computed: ComputedQuantity & { quantity_used: number },
   pricingCtx: PricingContext,
   isAirMode: boolean,
   currency: string,
@@ -790,7 +859,7 @@ async function resolveWithoutClientOverride(
   isLCL: boolean = false,
   preloadedDthcTariffs: DpwDthcTariffRow[] = [],
 ): Promise<{
-  rate: number; source: string; confidence: number; explanation: string;
+  rate: number; currency: string; source: string; confidence: number; explanation: string;
   quantity_used: number; unit_used: string; rule_id: string | null; conversion_used?: string;
 } | null> {
 
@@ -808,7 +877,7 @@ async function resolveWithoutClientOverride(
       if (tier) {
         const rate = tier.percent != null ? caf * tier.percent / 100 : (tier.price ?? 0);
         return {
-          rate, source: "customs_tier", confidence: 0.90,
+          rate, currency: tier.currency ?? currency, source: "customs_tier", confidence: 0.90,
           explanation: `fallback customs_tier: CAF=${caf}, percent=${tier.percent}`,
           quantity_used: computed.quantity_used, unit_used: computed.unit_used,
           rule_id: computed.rule_id, conversion_used: computed.conversion_used,
@@ -825,7 +894,7 @@ async function resolveWithoutClientOverride(
       );
       if (wTier) {
         return {
-          rate: wTier.price ?? 0, source: "customs_weight_tier", confidence: 0.85,
+          rate: wTier.price ?? 0, currency: wTier.currency ?? currency, source: "customs_weight_tier", confidence: 0.85,
           explanation: `fallback customs_weight_tier: weight=${weight}`,
           quantity_used: computed.quantity_used, unit_used: computed.unit_used,
           rule_id: computed.rule_id, conversion_used: computed.conversion_used,
@@ -842,10 +911,10 @@ async function resolveWithoutClientOverride(
     (serviceKey === "TRUCKING" || serviceKey === "ON_CARRIAGE") && !isAirMode && !isLCL;
 
   if (isContainerisedTransportService) {
-    const transportFb = findLocalTransportRate(preloadedTransportRates, serviceKey, pricingCtx, isAirMode, isLCL);
+    const transportFb = priceAllLocalTransport(preloadedTransportRates, serviceKey, pricingCtx, isAirMode, isLCL);
     if (!transportFb) return null;
     return {
-      rate: transportFb.rate, source: transportFb.source, confidence: transportFb.confidence,
+      rate: transportFb.rate, currency: transportFb.currency, source: transportFb.source, confidence: transportFb.confidence,
       explanation: `fallback ${transportFb.explanation}`,
       quantity_used: computed.quantity_used, unit_used: computed.unit_used,
       rule_id: computed.rule_id, conversion_used: computed.conversion_used,
@@ -865,6 +934,7 @@ async function resolveWithoutClientOverride(
     if (dthc.status !== "RESOLVED") return null;
     return {
       rate: dthc.amount,
+      currency: "XOF",
       source: `port_tariffs:DPW:${String(dthc.tariff.id ?? "").slice(0, 8)}`,
       confidence: 0.95,
       explanation: `fallback DTHC DP World ${dthc.family}: ${dthc.baseUnitAmount}/EVP x ${dthc.evpQuantity} EVP = ${dthc.amount}`,
@@ -880,14 +950,16 @@ async function resolveWithoutClientOverride(
   const catMode = isAirMode ? "AIR" : "SEA";
   const scopeOk = !catEntry?.mode_scope || catEntry.mode_scope === catMode;
   const priceOk = catEntry?.pricing_mode === "UNIT_RATE" ? catEntry.base_price > 0 : true;
-  const qtyOk = catEntry?.pricing_mode === "UNIT_RATE" ? (computed.quantity_used > 0) : true;
+  const catQuantity = multiplier(computed, catEntry?.unit_type);
 
-  if (catEntry && scopeOk && priceOk && qtyOk) {
+  if (catEntry && scopeOk && priceOk) {
+    // Lot 2.2 bis (T2) : prix unitaire sans quantité connue ⇒ aucune base, jamais un ×1 supposé.
+    if (catEntry.pricing_mode === "UNIT_RATE" && catQuantity === null) return null;
     const rate = catEntry.pricing_mode === "UNIT_RATE"
-      ? catEntry.base_price * computed.quantity_used
+      ? catEntry.base_price * catQuantity!
       : catEntry.base_price;
     return {
-      rate, source: "catalogue_sodatra", confidence: 0.95,
+      rate, currency: catEntry.currency ?? currency, source: "catalogue_sodatra", confidence: 0.95,
       explanation: `fallback catalogue: ${serviceKey}, base=${catEntry.base_price}`,
       quantity_used: computed.quantity_used, unit_used: computed.unit_used,
       rule_id: computed.rule_id, conversion_used: computed.conversion_used,
@@ -896,9 +968,10 @@ async function resolveWithoutClientOverride(
 
   // 4. Rate card
   const match = findBestRateCard(allCards, serviceKey, pricingCtx, lineUnit, currency, isAirMode, isLCL);
-  if (match) {
+  const cardAmount = match ? rateCardAmount(match.card, computed) : null;
+  if (match && cardAmount !== null) {
     return {
-      rate: match.card.value, source: match.card.source, confidence: match.score / 100,
+      rate: cardAmount, currency: match.card.currency ?? currency, source: match.card.source, confidence: match.score / 100,
       explanation: `fallback rate_card: ${match.explanation}`,
       quantity_used: computed.quantity_used, unit_used: computed.unit_used,
       rule_id: computed.rule_id, conversion_used: computed.conversion_used,
@@ -1105,6 +1178,14 @@ Deno.serve(async (req) => {
     const lookupInputs = await loadLookupInputs();
     const [rulesResult, conversionsResult, rateCardsResult, catalogueResult, modifiersResult, customsTiersResult, clientOverridesResult, transportRatesResult, dthcTariffsResult, feeLinesResult, feeRulesResult] = lookupInputs;
     if (readOnly && lookupInputs.some(result => result.error || !Array.isArray(result.data) || result.count !== result.data.length)) return respondError({ code: 'UPSTREAM_DB_ERROR', message: 'Diagnostic lookup unavailable', correlationId });
+    // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, T5) : une table tarifaire
+    // illisible n'est pas une table vide. Un tarif manquant ferait servir une source moins
+    // prioritaire ou un faux « aucun tarif » : l'appel échoue et l'appelant réserve les services.
+    // Exception inchangée : la grille DTHC, dont l'absence donne déjà TO_CONFIRM.
+    if (lookupInputs.some(result => result.error && result !== dthcTariffsResult && result !== rulesResult && result !== rateCardsResult) || (rulesResult.error && !partialDestination)) {
+      if (!readOnly) structuredLog({ level: "error", service: FUNCTION_NAME, op: "load_pricing_lookups", correlationId, errorCode: "UPSTREAM_DB_ERROR" });
+      return respondError({ code: 'UPSTREAM_DB_ERROR', message: 'Failed to load pricing tables', correlationId });
+    }
     const feeLines = (feeLinesResult.data || []) as FeeLineRow[];
     if (partialDestination && rulesResult.error) return respondError({ code: 'UPSTREAM_DB_ERROR', message: 'Partial destination tariff quantity rules unavailable', correlationId });
     const feeRules = (feeRulesResult.data || []) as FeeRuleRow[];
@@ -1286,7 +1367,7 @@ Deno.serve(async (req) => {
           : true;
         // CTO R2: UNIT_RATE needs valid quantity
         const qtyOk = catalogueEntry?.pricing_mode === "UNIT_RATE"
-          ? (computed.quantity_used != null && computed.quantity_used > 0)
+          ? multiplier(computed, catalogueEntry.unit_type) !== null
           : true;
 
         // ═══ Lot 1-B : détection placeholder catalogue export ═══
@@ -1294,9 +1375,9 @@ Deno.serve(async (req) => {
         // n'est pas un forfait gratuit volontaire : c'est un placeholder explicite.
         // On la fait tomber dans la branche fallback Lot 1 (TO_CONFIRM).
         // Conditions strictes cumulées (toute défaillance → comportement catalogue inchangé).
+        // Lot 2.2 bis (T4) : la description fait foi quels que soient le sens et le service ;
+        // un « Tarif à confirmer » à 0 n'est jamais une gratuité.
         const isCatalogPlaceholder =
-          pricingCtx.scope === "export" &&
-          EXPORT_PLACEHOLDER_SERVICE_KEYS.has(serviceKey) &&
           catalogueEntry?.pricing_mode === "FIXED" &&
           catalogueEntry?.base_price === 0 &&
           isTarifAConfirmer(catalogueEntry?.description);
@@ -1356,6 +1437,16 @@ Deno.serve(async (req) => {
         const keyAny = `${pricingCtx.client_code}::${serviceKey}::*`;
         const override = clientOverrideMap.get(keyScoped) ?? clientOverrideMap.get(keyAny);
 
+        // Lot 2.2 bis (T2/T3) : tarif contractuel applicable mais incalculable (quantité ou devise) :
+        // réserve explicite, jamais remplacé en silence par un tarif moins prioritaire.
+        const reserveOverride = (source: string, explanation: string, conversion: string | undefined) => {
+          pricedLines.push({
+            id: line.id, rate: null, currency, source, confidence: 0, explanation,
+            quantity_used: computed.quantity_unknown ? null : computed.quantity_used, unit_used: computed.unit_used,
+            rule_id: computed.rule_id, conversion_used: conversion,
+          });
+          missing.push(serviceKey);
+        };
         if (override) {
           // CTO Fix #2: Stable UTC date string for temporal validity
           const todayStr = new Date().toISOString().slice(0, 10); // 'YYYY-MM-DD' UTC
@@ -1365,16 +1456,19 @@ Deno.serve(async (req) => {
           if (dateValid) {
             let lineTotal = 0;
             let skipOverride = false;
+            let overrideCurrency = override.currency ?? currency;
 
             if (override.pricing_mode === "FIXED") {
               lineTotal = override.base_price;
             } else if (override.pricing_mode === "UNIT_RATE") {
-              // CTO Fix #4: Use computed.quantity_used, skip if null/<=0
-              if (!computed.quantity_used || computed.quantity_used <= 0) {
-                skipOverride = true;
-              } else {
-                lineTotal = override.base_price * computed.quantity_used;
+              // CTO Fix #4: Use computed.quantity_used, skip if null/<=0. La table contractuelle n'a pas
+              // de colonne d'unité : le prix vaut par unité de la règle du service, jamais sans règle.
+              const overrideQuantity = computed.basis ? knownQuantity(computed) : null;
+              if (overrideQuantity === null) {
+                reserveOverride("missing_quantity", `Cannot price ${serviceKey}: ${computed.conversion_used}`, computed.conversion_used);
+                continue;
               }
+              lineTotal = override.base_price * overrideQuantity;
             } else if (override.pricing_mode === "PERCENTAGE") {
               // Phase V3.3: Percentage override — resolve fallback then apply %
               const fallback = await resolveWithoutClientOverride(
@@ -1384,6 +1478,13 @@ Deno.serve(async (req) => {
               );
 
               if (fallback) {
+                // Le pourcentage garde la devise de sa base ; un minimum dans une autre devise ne s'y compare pas.
+                const baseCurrency = normalizeCurrency(fallback.currency) ?? fallback.currency;
+                if (baseCurrency !== (normalizeCurrency(overrideCurrency) ?? overrideCurrency)) {
+                  reserveOverride("TO_CONFIRM", `Tarif contractuel à confirmer pour ${serviceKey} : base de calcul en ${baseCurrency}, tarif client en ${overrideCurrency}, aucune conversion appliquée.`, computed.conversion_used);
+                  continue;
+                }
+                overrideCurrency = baseCurrency;
                 lineTotal = fallback.rate * override.base_price / 100;
               } else {
                 skipOverride = true; // No fallback found, line falls to no_match
@@ -1419,7 +1520,7 @@ Deno.serve(async (req) => {
               pricedLines.push({
                 id: line.id,
                 rate: lineTotal,
-                currency: override.currency || currency,
+                currency: overrideCurrency,
                 source: `${modeLabel}${modSuffix}`,
               ...(partialDestination ? { tariff_reference: selectedTariffReference('pricing_client_overrides', override, new Date().toISOString()) } : {}),
                 confidence: 1.0,
@@ -1492,7 +1593,7 @@ Deno.serve(async (req) => {
 
       if (isContainerisedTransportService) {
         let transportUnresolved: string | null = null;
-        const transportFallback = findLocalTransportRate(preloadedTransportRates, serviceKey, pricingCtx, isAirMode, isLCL,
+        const transportFallback = priceAllLocalTransport(preloadedTransportRates, serviceKey, pricingCtx, isAirMode, isLCL,
           (message) => { transportUnresolved = message; });
 
         if (transportFallback) {
@@ -1521,7 +1622,7 @@ Deno.serve(async (req) => {
             source: `local_transport_rate${modSuffix}`,
             confidence: transportFallback.confidence,
             explanation: transportFallback.explanation,
-            quantity_used: computed.quantity_used ?? 1,
+            quantity_used: transportFallback.voyages,
             unit_used: computed.unit_used,
             rule_id: computed.rule_id,
             conversion_used: computed.conversion_used,
@@ -1638,7 +1739,7 @@ Deno.serve(async (req) => {
             pricedLines.push({
               id: line.id,
               rate: lineTotal,
-              currency: tier.currency || currency,
+              currency: tier.currency ?? currency,
               source: `customs_tier${modSuffix}`,
               ...(partialDestination ? { tariff_reference: selectedTariffReference('pricing_customs_tiers', tier, new Date().toISOString()) } : {}),
               confidence: 0.90,
@@ -1699,7 +1800,7 @@ Deno.serve(async (req) => {
             pricedLines.push({
               id: line.id,
               rate: lineTotal,
-              currency: weightTier.currency || currency,
+              currency: weightTier.currency ?? currency,
               source: `customs_weight_tier${modSuffix}`,
               ...(partialDestination ? { tariff_reference: selectedTariffReference('pricing_customs_tiers', weightTier, new Date().toISOString()) } : {}),
               confidence: 0.85,
@@ -1717,6 +1818,25 @@ Deno.serve(async (req) => {
 
       // ═══ Phase PRICING V1: Catalogue resolver (priority over rate cards) ═══
       const {catalogueEntry,scopeOk,priceOk,qtyOk,isCatalogPlaceholder}=catalogueConditions();
+      const matchedCard = fixedQuantityCard ? quantityForfaitCard : findBestRateCard(allCards, serviceKey, pricingCtx, lineUnit, currency, isAirMode, isLCL);
+
+      // Lot 2.2 bis (T2) : le tarif applicable est un prix unitaire et la quantité est inconnue.
+      const unitTariffApplies = !singleSourceInternalFee && !!catalogueEntry && scopeOk && priceOk && catalogueEntry.pricing_mode === "UNIT_RATE";
+      const catalogueServes = !!catalogueEntry && scopeOk && priceOk && qtyOk && !isCatalogPlaceholder && !singleSourceInternalFee;
+      if ((unitTariffApplies && !qtyOk) || (!catalogueServes && matchedCard && !fixedQuantityCard && rateCardAmount(matchedCard.card, computed) === null)) {
+        // Quantité connue mais dans une autre unité que le tarif : motif exact, pas « quantité manquante ».
+        const tariffUnit = unitTariffApplies ? catalogueEntry.unit_type : matchedCard?.card.unit;
+        const incompatible = knownQuantity(computed) !== null;
+        pricedLines.push({
+          id: line.id, rate: null, currency, source: incompatible ? "TO_CONFIRM" : "missing_quantity",
+          confidence: 0, explanation: incompatible
+            ? `Tarif à confirmer pour ${serviceKey} : prix exprimé par « ${tariffUnit || "unité non renseignée"} », quantité du dossier en « ${computed.unit_used} ». Compatibilité non démontrée.`
+            : `Cannot price ${serviceKey}: ${computed.conversion_used}`,
+          quantity_used: null, unit_used: computed.unit_used, rule_id: computed.rule_id, conversion_used: computed.conversion_used,
+        });
+        missing.push(serviceKey);
+        continue;
+      }
 
       if (catalogueEntry && scopeOk && priceOk && qtyOk && !isCatalogPlaceholder && !singleSourceInternalFee) {
         // Calculate lineTotal based on pricing_mode
@@ -1750,7 +1870,7 @@ Deno.serve(async (req) => {
         pricedLines.push({
           id: line.id,
           rate: lineTotal,
-          currency: catalogueEntry.currency || currency,
+          currency: catalogueEntry.currency ?? currency,
           source: `catalogue_sodatra${modSuffix}`,
           ...(partialDestination ? { tariff_reference: selectedTariffReference('pricing_service_catalogue', catalogueEntry, new Date().toISOString()) } : {}),
           confidence: 0.95,
@@ -1764,13 +1884,13 @@ Deno.serve(async (req) => {
       }
 
       // ═══ P1-A: Progressive matching with scoring (fallback) ═══
-      const match = fixedQuantityCard ? quantityForfaitCard : findBestRateCard(allCards, serviceKey, pricingCtx, lineUnit, currency, isAirMode, isLCL);
+      const match = matchedCard;
 
       if (match) {
         pricedLines.push({
           id: line.id,
-          rate: match.card.value,
-          currency: match.card.currency || currency,
+          rate: fixedQuantityCard ? match.card.value : rateCardAmount(match.card, computed),
+          currency: match.card.currency ?? currency,
           source: match.card.source,
           ...(partialDestination ? { tariff_reference: selectedTariffReference('pricing_rate_cards', match.card, new Date().toISOString()) } : {}),
           confidence: match.score / 100,
@@ -1801,7 +1921,7 @@ Deno.serve(async (req) => {
           // ═══ Lot 1 : Export placeholder → TO_CONFIRM (signal runtime uniquement) ═══
           // Règle métier (whitelist EXPORT_PLACEHOLDER_SERVICE_KEYS définie au niveau module) :
           //   - source: "TO_CONFIRM" UNIQUEMENT si scope=export ET serviceKey ∈ whitelist
-          //   - rate reste null (run-pricing fera ?? 0 pour amount final)
+          //   - rate reste null (run-pricing garde ce montant absent)
           //   - missing[] est conservé (TO_CONFIRM ≠ résolu)
           //   - missing_quantity n'est PAS converti (cas distinct, donnée manquante)
           // Lot 1-B : alimenté également depuis le bloc catalogue via isCatalogPlaceholder
@@ -1907,6 +2027,8 @@ Deno.serve(async (req) => {
       const fmt = (n: number) => n.toLocaleString("fr-FR");
       const src = pl.source.replace(/\+modifiers$/, "");
       const rate = pl.rate ?? 0;
+      // Lot 2.2 bis (T3) : la phrase affiche la devise réelle de la ligne, jamais « FCFA » par défaut.
+      const devise = isXofCurrency(pl.currency) ? "FCFA" : pl.currency;
 
       // Lot 1-A: préserver l'explication TO_CONFIRM (avant tout fallback technique)
       if (src === "TO_CONFIRM") {
@@ -1928,14 +2050,15 @@ Deno.serve(async (req) => {
         const base = baseMatch ? parseInt(baseMatch[1]) : rate;
         const qty = qtyMatch ? parseFloat(qtyMatch[1]) : pl.quantity_used;
         if (modeMatch?.[1] === "UNIT_RATE" && base > 0) {
-          return `Catalogue SODATRA : ${fmt(base)} × ${qty} ${pl.unit_used || ""} = ${fmt(rate)} FCFA`;
+          return `Catalogue SODATRA : ${fmt(base)} × ${qty} ${pl.unit_used || ""} = ${fmt(rate)} ${devise}`;
         }
-        return `Catalogue SODATRA : forfait ${fmt(rate)} FCFA`;
+        return `Catalogue SODATRA : forfait ${fmt(rate)} ${devise}`;
       }
       if (src === "local_transport_rate") {
         const destMatch = pl.explanation.match(/dest=([^,]+)/);
         const dest = destMatch?.[1] || "";
-        return `Transport local${dest ? ` (${dest})` : ""} : ${fmt(rate)} FCFA/voyage`;
+        const voyages = pl.explanation.match(/voyages=(\d+)/)?.[1];
+        return `Transport local${dest ? ` (${dest})` : ""} : ${fmt(rate)} ${devise}${voyages ? ` pour ${voyages} voyages` : "/voyage"}`;
       }
       if (src === "customs_tier") {
         const pctMatch = pl.explanation.match(/percent=([\d.]+)/);
@@ -1943,21 +2066,21 @@ Deno.serve(async (req) => {
         const pct = pctMatch ? parseFloat(pctMatch[1]) : null;
         const caf = cafMatch ? parseFloat(cafMatch[1]) : null;
         if (pct != null && caf != null) {
-          return `Barème douane CAF : ${pct}% de ${fmt(caf)} = ${fmt(rate)} FCFA`;
+          return `Barème douane CAF : ${pct}% de ${fmt(caf)} = ${fmt(rate)} ${devise}`;
         }
-        return `Barème douane CAF : ${fmt(rate)} FCFA`;
+        return `Barème douane CAF : ${fmt(rate)} ${devise}`;
       }
       if (src === "customs_weight_tier") {
         const tierMatch = pl.explanation.match(/tier=([\d∞.-]+)/);
         const weightMatch = pl.explanation.match(/weight=([\d.]+)/);
         const tierRange = tierMatch?.[1] || "?";
         const weight = weightMatch ? `${fmt(parseFloat(weightMatch[1]))} kg` : "";
-        return `Barème douane poids${weight ? ` (${weight})` : ""} : tranche ${tierRange} kg, forfait ${fmt(rate)} FCFA`;
+        return `Barème douane poids${weight ? ` (${weight})` : ""} : tranche ${tierRange} kg, forfait ${fmt(rate)} ${devise}`;
       }
       if (src === "client_override" || src === "client_override_percentage") {
         const clientMatch = pl.explanation.match(/client=([^,]+)/);
         const client = clientMatch?.[1] || "";
-        return `Tarif contractuel${client ? ` client ${client}` : ""} : ${fmt(rate)} FCFA`;
+        return `Tarif contractuel${client ? ` client ${client}` : ""} : ${fmt(rate)} ${devise}`;
       }
       if (src === "no_match") {
         return "Aucun tarif trouvé — à confirmer";
@@ -1967,17 +2090,17 @@ Deno.serve(async (req) => {
       }
       // port_tariffs, rate_card, or other fallbacks
       if (pl.source.startsWith("port_tariffs")) {
-        return `Grille portuaire : ${fmt(rate)} FCFA`;
+        return `Grille portuaire : ${fmt(rate)} ${devise}`;
       }
       // V4.1.7b: Parse rate card match details from technical explanation
       const matchInfo = pl.explanation.match(/match:\s*([^,]+),\s*score=(\d+)/);
       if (matchInfo) {
         const cardName = matchInfo[1].replace(/\+/g, ' ');
         const score = matchInfo[2];
-        return `Grille tarifaire ${cardName} : ${fmt(rate)} FCFA (confiance ${score}%)`;
+        return `Grille tarifaire ${cardName} : ${fmt(rate)} ${devise} (confiance ${score}%)`;
       }
       const confPct = Math.round(pl.confidence * 100);
-      return `Grille tarifaire : ${fmt(rate)} FCFA (confiance ${confPct}%)`;
+      return `Grille tarifaire : ${fmt(rate)} ${devise} (confiance ${confPct}%)`;
     }
 
     // ═══ V4.1.7: Replace technical explanations with human-readable ones ═══

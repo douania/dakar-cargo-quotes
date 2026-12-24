@@ -182,8 +182,8 @@ function fakeDb(extraTables: Record<string, Record<string, unknown>[]> = {}) {
     port_tariffs: [{ ...base, id: "dg", cargo_type: "DANGEROUS", classification: "Produits dangereux (IMDG classe 1-9)", amount: 155000, surcharge_percent: 50 },
       { ...base, id: "rf", cargo_type: "REEFER", classification: "Conteneurs frigorifiques", amount: 170500, surcharge_percent: 0 }],
     carrier_billing_templates: [
-      { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_BL", default_amount: 1000, charge_code: "DOC", charge_name: "Documentation" },
-      { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_CNT", default_amount: 50, charge_code: "DG", charge_name: "DG surcharge" }],
+      { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_BL", default_amount: 1000, charge_code: "DOC", effective_date: "2025-01-01", charge_name: "Documentation" },
+      { carrier: "GENERIC", operation_type: "IMPORT", is_active: true, evidence_level: "official", currency: "XOF", calculation_method: "PER_CNT", default_amount: 50, charge_code: "DG", effective_date: "2025-01-01", charge_name: "DG surcharge" }],
     warehouse_franchise: [{ is_active: true, free_days: 10, rate_per_day: 100, rate_unit: "test", cargo_type: "FCL" }],
     local_transport_rates: [LOCAL_TRANSPORT_CONTAINER_20, LOCAL_TRANSPORT_CONTAINER_40].map((type, i) => ({
       origin: "Dakar Port", destination: "KAOLACK", container_type: type, cargo_category: "Dry", rate_amount: i ? 2000 : 1000,
@@ -272,7 +272,8 @@ Deno.test("scenario DAP services: invalid opt-ins and contradictory groups fail 
 });
 
 Deno.test("scenario DAP services: known value and HS still exclude customs intentionally, not a zero-value workaround", async () => {
-  const tariffs = { hs_codes: [{ code: "850440", code_normalized: "850440", dd: 10, rs: 0, pcs: 0, pcc: 0, cosec: 0, surtaxe: 0, tin: 0, t_conj: 0, tva: 0 }] };
+  const tariffs = { hs_codes: [{ code: "850440", code_normalized: "850440", dd: 10, rs: 0, pcs: 0, pcc: 0, cosec: 0, surtaxe: 0, tin: 0, t_conj: 0, tva: 0 }],
+    tax_rates: [{ code: "PROMAD", rate: 0, is_active: true, effective_date: "2024-01-01" }] };
   const input = { ...request(), hsCode: "850440" };
   const before = JSON.stringify(input);
   const legacy = await generateQuotationLines(fakeDb(tariffs), input);

@@ -89,6 +89,7 @@ const MARITIME_REMOVE_ONLY_KEYS = new Set([
 
 export function readOverridesFromFacts(
   facts: ServiceOverrideFactMap | ServiceOverrideFact[],
+  extraKnownKeys?: ReadonlySet<string> | null,
 ): ServiceOverrides {
   const empty: ServiceOverrides = { add: [], remove: [] };
   try {
@@ -109,7 +110,7 @@ export function readOverridesFromFacts(
       if (!Array.isArray(arr)) return [];
       return arr.filter((v): v is string => typeof v === 'string')
         .map(v => v.trim().toUpperCase())
-        .filter(v => v && (ALL_KNOWN_SERVICE_KEYS.has(v) ||
+        .filter(v => v && (ALL_KNOWN_SERVICE_KEYS.has(v) || extraKnownKeys?.has(v) ||
           (allowMaritimeRemoval && MARITIME_REMOVE_ONLY_KEYS.has(v))));
     };
     const parsedRecord = parsed as Record<string, unknown>;

@@ -22,6 +22,10 @@ import { weightBasisNotice, quotationWeightNotices } from "../_shared/quotation-
 
 import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { provisionalServicePrice } from "../_shared/provisional-service-price.ts";
+// STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis) : montants, devises, pannes et réserves.
+import { confirmedXofAmount, isTariffInForce, isXofCurrency, qualifyReservedLines, reserveForeignCurrencyLine, reserveLine, selectCurrentCarrierCharges } from "../_shared/billable-amount.ts";
+import { requestPackagePricing, unavailableServiceLine } from "../_shared/package-pricing-response.ts";
+import { addPackageAmount, assertSomethingPriced, sumFirmPackageServiceLines } from "./package-totals.ts";
 import { isToConfirmLine } from "../_shared/quotation-line-status.ts";
 import { resolvePadClassification } from "../_shared/pad/resolvePadClassification.ts";
 import {
@@ -466,11 +470,49 @@ export async function getSelectedPartnerOfferGuard(
 // Cette convention est minimale et réversible — à réévaluer si package EXPORT_DDP apparaît.
 const EXPORT_HONORAIRES_KEYS = new Set(['AGENCY']);
 
+/**
+ * Lot 2.2 bis (T8) : redevance PAD officielle EN VIGUEUR pour une catégorie. Expirée, future, non
+ * probante, absente ou ambiguë : null, et la réserve PAD existante prend le relais.
+ */
+async function readCurrentPadTariff(serviceClient: any, classification: string): Promise<{ amount: number } | null> {
+  const { data, error } = await serviceClient
+    .from('port_tariffs')
+    .select('amount, unit, classification, evidence_level, effective_date, expiry_date')
+    .eq('provider', 'PAD')
+    .eq('category', 'DROIT_PASSAGE')
+    .eq('operation_type', 'IMPORT')
+    .eq('cargo_type', 'CONTENEUR')
+    .eq('classification', classification)
+    .eq('is_active', true);
+  if (error) throw error;
+  const today = new Date().toISOString().slice(0, 10);
+  const current = (data || []).filter((row: { evidence_level?: string }) =>
+    ['official', 'validated_internal'].includes(String(row.evidence_level)) && isTariffInForce(row, today));
+  return current.length === 1 ? current[0] : null;
+}
+
+/**
+ * STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis, B4/T6). Le code HS vient-il d'une
+ * décision humaine, face à un détail d'article resté documentaire ? Le moteur ne lui oppose alors pas le
+ * code du document. Deux décisions humaines contradictoires, ou un code extrait, restent à confirmer.
+ */
+function isOperatorHsDecision(facts: any[] | null | undefined): boolean {
+  const human = (key: string) => (facts || []).some((f) => f.fact_key === key &&
+    (f.is_validated === true || ['operator', 'operator_correction', 'manual_input'].includes(f.source_type ?? '')));
+  return human('cargo.hs_code') && !human('cargo.articles_detail');
+}
+
+/** Lot 2.2 bis (T7) : totaux moteur absents = aucun poste moteur ; le package ne doit pas s'y perdre. */
+function packageTotalsTarget(totals: unknown): Record<string, unknown> {
+  return totals && typeof totals === 'object' && !Array.isArray(totals) ? totals as Record<string, unknown> : {};
+}
+
 function classifyExportTotals(lines: any[]): { honoraires: number; operationnel: number; debours: number } {
   let honoraires = 0;
   let operationnel = 0;
   for (const line of lines) {
-    const amount = Number(line?.amount) || 0;
+    // Lot 2.2 bis (T3/T4) : seuls les montants fermes en francs CFA entrent dans le total.
+    const amount = confirmedXofAmount(line);
     const category = String(line?.category || line?.canonical?.service_key || '').trim().toUpperCase();
     if (EXPORT_HONORAIRES_KEYS.has(category)) {
       honoraires += amount;
@@ -982,6 +1024,7 @@ function isEligibleCmaCgmCommissionTemplate(template: any): boolean {
     normalizeCarrierCode(template?.carrier) === 'CMA_CGM' &&
     String(template?.charge_code || '').trim().toUpperCase() === 'COMM' &&
     template?.is_active === true &&
+    isTariffInForce(template, new Date().toISOString().slice(0, 10)) &&
     VALID_CARRIER_COMMISSION_EVIDENCE_LEVELS.has(String(template?.evidence_level || '').trim().toLowerCase()) &&
     String(template?.calculation_method || '').trim().toUpperCase() === 'PERCENTAGE' &&
     Number(template?.default_amount) === CMA_CGM_DEBOURS_COMMISSION_PERCENT
@@ -1161,10 +1204,8 @@ export function applyExplicitServiceRemovals(
 
   // A line whose amount is not a finite non-zero number weighed 0 in the engine
   // totals: it may leave without delta and without requiring a bucket.
-  const firmRemovedLines = removedLines.filter((line) => {
-    const amount = Number(line?.amount);
-    return Number.isFinite(amount) && amount !== 0;
-  });
+  // Lot 2.2 bis : une ligne à confirmer ou dans une autre devise n'y a jamais été comptée.
+  const firmRemovedLines = removedLines.filter((line) => confirmedXofAmount(line) !== 0);
   if (removedLines.length === 0 || firmRemovedLines.length === 0) {
     return { keptLines, removedLines, adjustedTotals: engineTotals };
   }
@@ -1402,10 +1443,12 @@ Deno.serve(async (req) => {
     // ═══ H2-c2 : lignes d'honoraires actives (source unique paramétrable) ═══
     // Codes : classification honoraires / assiette TVA et enrichissement des
     // packages import-transit ; libellés : ligne de devis. Lecture seule.
-    const { data: activeFeeLinesData } = await serviceClient
+    const { data: activeFeeLinesData, error: activeFeeLinesError } = await serviceClient
       .from('fee_lines')
       .select('code, label_fr, is_active')
       .eq('is_active', true);
+    // Lot 2.2 bis (T5) : honoraires illisibles ≠ aucun honoraire. Arrêt avant toute écriture.
+    if (activeFeeLinesError) throw new Error(`fee_lines unavailable: ${activeFeeLinesError.message}`);
     const activeFeeLines = (activeFeeLinesData || []) as Array<{ code?: string | null; label_fr?: string | null }>;
     const feeLineCodes = collectFeeLineCodes(activeFeeLines);
     const feeLineLabels = new Map<string, string>(
@@ -2212,6 +2255,7 @@ Deno.serve(async (req) => {
             clientCompany: lc.inputs.clientCompany,
             hsCode: lc.inputs.hsCode,
             articlesDetail: lc.inputs.articlesDetail,
+            ...(isOperatorHsDecision(lc.mergedFacts) ? { hsCodeOperatorDecision: true } : {}),
             regimeCode: lc.inputs.regimeCode || undefined,
             freightAmount: lc.inputs.freightCost,
             freightCurrency: lc.inputs.freightCurrency,
@@ -2263,7 +2307,7 @@ Deno.serve(async (req) => {
           // Build tariff sources for this lot
           const lotSourceMap = new Map<string, any>();
           for (const line of lotLines) {
-            if (line.source?.reference && line.source?.type !== "TO_CONFIRM") {
+            if (line.source?.reference && !isToConfirmLine(line)) {
               const key = `${line.source.type}_${line.source.reference}`;
               lotSourceMap.set(key, {
                 type: line.source.type, reference: line.source.reference,
@@ -2306,8 +2350,10 @@ Deno.serve(async (req) => {
               // l'enrichissement des lots import / transit (les lots export gardent
               // leur classification propre), sauf si le moteur ou le package la couvre.
               if (!lotPackageKey.startsWith('EXPORT_')) {
+                // Lot 2.2 bis (T1) : un honoraire retiré par l'opérateur n'est jamais réintroduit.
+                const lotRemovedFeeCodes = resolveExplicitlyRemovedServiceKeys(readOverridesFromFacts(lc.mergedFacts, feeLineCodes));
                 for (const code of feeLineCodes) {
-                  if (!lotCoveredKeys.has(code) && !lotMissingKeys.includes(code)) lotMissingKeys.push(code);
+                  if (!lotRemovedFeeCodes.has(code) && !lotCoveredKeys.has(code) && !lotMissingKeys.includes(code)) lotMissingKeys.push(code);
                 }
               }
 
@@ -2353,61 +2399,62 @@ Deno.serve(async (req) => {
                 };
 
                 const pslUrl = `${supabaseUrl}/functions/v1/price-service-lines`;
-                const pslRes = await fetch(pslUrl, {
-                  method: 'POST',
-                  headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-                  body: JSON.stringify({
-                    case_id,
-                    service_lines: lotServiceInputs,
-                    pricing_context_override: pricingCtxOverride,
-                  }),
-                });
+                const pricing = await requestPackagePricing(pslUrl, authHeader, {
+                  case_id,
+                  service_lines: lotServiceInputs,
+                  pricing_context_override: pricingCtxOverride,
+                }, lotServiceInputs);
 
                 // P5.1: Build UUID→service_key lookup before consuming response
                 const idToServiceKey = new Map(lotServiceInputs.map(sl => [sl.id, sl.service]));
 
-                if (pslRes.ok) {
-                  const pslData = await pslRes.json();
-                  const pricedLines = pslData?.data?.priced_lines || [];
-                  for (const pl of pricedLines) {
-                    // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
-                    if (pl.source === 'fee_rule_skipped') continue;
-                    const serviceKey = idToServiceKey.get(pl.id) || pl.id;
-                    const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
-                    // MULTI-LOT-TERMINAL-1 (GO CTO 2026-09-26): a service without an amount keeps that
-                    // state and its reserve (TO_CONFIRM, amount null) — never a silent 0. A priced 0 stays 0.
-                    const unresolved = pl.rate === null || pl.rate === undefined;
-                    const packageLine = canonicalizeLine({
-                      category: serviceKey,
-                      label: label,
-                      amount: unresolved ? null : pl.rate,
-                      currency: pl.currency || 'XOF',
-                      type: 'service_package',
-                      bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
-                      source: pl.air_handling ? airHandlingSource(pl.air_handling) : unresolved
-                        ? { type: 'TO_CONFIRM', reference: `P5:${pl.source || 'price-service-lines'}`, confidence: 0,
-                            note: pl.explanation || `${label} : montant à confirmer.` }
-                        : { type: pl.source || 'price-service-lines', reference: 'P5', confidence: pl.confidence ?? 0 },
-                      ...(unresolved ? { notes: pl.explanation || `${label} : montant à confirmer.` } : {}),
-                      quantity: pl.quantity_used ?? 1,
-                      unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
-                      explanation: pl.explanation || '',
-                      lot_index: lc.lot_index,
-                      lot_label: lc.lot_label,
-                    }, { origin_layer: 'package_enrichment' });
-                    taggedLines.push(
-                      isLocalTransportRateSource(pl.source)
-                        ? withLocalTransportDebours(packageLine)
-                        : packageLine,
-                    );
-                  }
-                  console.log(`[P5] Lot ${lc.lot_index}: merged ${pricedLines.length} priced service lines`);
-                } else {
-                  console.warn(`[P5] Lot ${lc.lot_index}: price-service-lines failed (${pslRes.status}), continuing`);
+                const pricedLines = pricing.priced;
+                for (const pl of pricedLines) {
+                  // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
+                  if (pl.source === 'fee_rule_skipped') continue;
+                  const serviceKey = idToServiceKey.get(pl.id) || pl.id;
+                  const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
+                  // MULTI-LOT-TERMINAL-1 (GO CTO 2026-09-26): a service without an amount keeps that
+                  // state and its reserve (TO_CONFIRM, amount null) — never a silent 0. A priced 0 stays 0.
+                  const unresolved = pl.rate === null || pl.rate === undefined;
+                  const packageLine = reserveForeignCurrencyLine(canonicalizeLine({
+                    category: serviceKey,
+                    label: label,
+                    amount: unresolved ? null : pl.rate,
+                    currency: pl.currency,
+                    type: 'service_package',
+                    bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
+                    source: pl.air_handling ? airHandlingSource(pl.air_handling) : unresolved
+                      ? { type: 'TO_CONFIRM', reference: `P5:${pl.source || 'price-service-lines'}`, confidence: 0,
+                          note: pl.explanation || `${label} : montant à confirmer.` }
+                      : { type: pl.source || 'price-service-lines', reference: 'P5', confidence: pl.confidence ?? 0 },
+                    ...(unresolved ? { notes: pl.explanation || `${label} : montant à confirmer.` } : {}),
+                    quantity: pl.quantity_used ?? null,
+                    unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
+                    explanation: pl.explanation || '',
+                    lot_index: lc.lot_index,
+                    lot_label: lc.lot_label,
+                  }, { origin_layer: 'package_enrichment' }));
+                  taggedLines.push(
+                    isLocalTransportRateSource(pl.source)
+                      ? withLocalTransportDebours(packageLine)
+                      : packageLine,
+                  );
                 }
+                console.log(`[P5] Lot ${lc.lot_index}: merged ${pricedLines.length} priced service lines`);
+                // Lot 2.2 bis (T5) : un service sans réponse reste visible, à confirmer, jamais perdu.
+                for (const missing of pricing.unanswered) {
+                  const label = feeLineLabels.get(missing.service) || SERVICE_KEY_LABELS[missing.service] || missing.service;
+                  taggedLines.push({ ...canonicalizeLine(
+                    unavailableServiceLine(missing.service, label, pricing.failure!, isInternalFeeServiceKey(missing.service, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined),
+                    { origin_layer: 'package_enrichment' }), lot_index: lc.lot_index, lot_label: lc.lot_label });
+                }
+                if (pricing.failure) console.warn(`[P5] Lot ${lc.lot_index}: ${pricing.unanswered.length} service(s) à confirmer — ${pricing.failure}`, pricing.error);
               }
             } catch (p5LotError) {
-              console.warn(`[P5] Lot ${lc.lot_index}: package enrichment failed, continuing:`, p5LotError);
+              // Lot 2.2 bis (T5) : un enrichissement interrompu ne peut pas produire un lot « réussi ».
+              console.error(`[P5] Lot ${lc.lot_index}: package enrichment failed:`, p5LotError);
+              throw p5LotError;
             }
           }
 
@@ -2419,7 +2466,7 @@ Deno.serve(async (req) => {
             for (let i = taggedLines.length - 1; i >= 0; i--) {
               const existing = taggedLines[i];
               if (existing?.category !== 'PAD_DROIT_PASSAGE') continue;
-              if (Number(existing.amount) > 0 && String(existing.source?.type ?? '').toUpperCase() !== 'TO_CONFIRM') {
+              if (Number(existing.amount) > 0 && !isToConfirmLine(existing)) {
                 throw new Error(`Lot ${lc.lot_index}: priced PAD line outside the confirmed decision`);
               }
               taggedLines.splice(i, 1);
@@ -2438,17 +2485,11 @@ Deno.serve(async (req) => {
           // CUSTOMS_DAKAR fermes de price-service-lines rejoignent
           // `totals.honoraires` (assiette TVA SODATRA) ainsi que dap / ddp.
           // Les lots export gardent leur propre classification ci-dessous.
-          if (!isLotExportFlow && lotEngineResponse.totals && typeof lotEngineResponse.totals === 'object') {
-            const packageInternalFees = sumFirmInternalFeePackageLines(taggedLines, feeLineCodes);
-            if (packageInternalFees > 0) {
-              const t = lotEngineResponse.totals as Record<string, unknown>;
-              for (const field of ['honoraires', 'dap', 'ddp']) {
-                if (typeof t[field] === 'number' && Number.isFinite(t[field] as number)) {
-                  t[field] = (t[field] as number) + packageInternalFees;
-                }
-              }
-              console.log(`[HONORAIRES-1] Lot ${lc.lot_index}: honoraires package ajoutés aux totaux — ${packageInternalFees}`);
-            }
+          // Lot 2.2 bis (T7) : les autres prestations fermes du package rejoignent l'opérationnel, une seule fois.
+          if (!isLotExportFlow) {
+            const t = lotEngineResponse.totals = packageTotalsTarget(lotEngineResponse.totals);
+            addPackageAmount(t, 'honoraires', sumFirmInternalFeePackageLines(taggedLines, feeLineCodes));
+            addPackageAmount(t, 'operationnel', sumFirmPackageServiceLines(taggedLines, feeLineCodes));
           }
 
           // ═══ EXPORT-GUARD: Recalculate totals + sources after P5 enrichment for export lots ═══
@@ -2464,7 +2505,7 @@ Deno.serve(async (req) => {
 
             // Complete lotSourceMap with P5 export line sources (Bug 4 fix)
             for (const line of taggedLines) {
-              if (line.source?.reference && line.source?.type !== 'TO_CONFIRM') {
+              if (line.source?.reference && !isToConfirmLine(line)) {
                 const key = `${line.source.type}_${line.source.reference}`;
                 if (!lotSourceMap.has(key)) {
                   lotSourceMap.set(key, {
@@ -2479,6 +2520,8 @@ Deno.serve(async (req) => {
             console.log(`[EXPORT-GUARD] Lot ${lc.lot_index}: recalculated totals — honoraires=${exportClassification.honoraires}, operationnel=${exportClassification.operationnel}, debours=0`);
           }
 
+          // Lot 2.2 bis (T5) : panne totale du chiffrage d'un lot = échec, jamais un lot « réussi » à zéro.
+          assertSomethingPriced(taggedLines);
           const lotCommercialTotals = computeCommercialTotals({
             engineTotals: lotEngineResponse.totals || lotEngineTotals,
             lines: taggedLines,
@@ -2571,16 +2614,17 @@ Deno.serve(async (req) => {
 
       // MULTI-LOT-TERMINAL-1 (GO CTO 2026-09-26): incompleteness follows the run to storage.
       const mlToConfirmCount = allTaggedLines.filter((l: { source?: { type?: unknown } }) =>
-        String(l?.source?.type ?? "").trim().split("+")[0].split(":")[0].toUpperCase() === "TO_CONFIRM").length;
+        isToConfirmLine({ source: l?.source })).length;
       const mlWeightNotices = quotationWeightNotices(allTaggedLines);
-      const mlQualification = mlToConfirmCount > 0 || mlWeightNotices.length > 0 ? {
+      // Lot 2.2 bis (T5/T6) : les motifs propres aux postes réservés complètent la qualification.
+      const mlQualification = qualifyReservedLines(mlToConfirmCount > 0 || mlWeightNotices.length > 0 ? {
         level: "provisional",
         reasons: [
           ...(mlToConfirmCount > 0 ? [{ code: "RATE_PENDING_CONFIRMATION", message: "Au moins un poste tarifaire est en attente de confirmation (TO_CONFIRM)." }] : []),
           ...mlWeightNotices.map(message => ({ code: "PROVISIONAL_WEIGHT_BASIS", message })),
         ],
         firmTotalPolicy: mlToConfirmCount > 0 ? "excludes_reserved_items" : "all_included",
-      } : null;
+      } : null, allTaggedLines);
 
       // Dual storage: structured detail in outputs_json + root-level columns
       const mlOutputsJson = {
@@ -3355,53 +3399,54 @@ Deno.serve(async (req) => {
             }));
 
             const pslUrl = `${supabaseUrl}/functions/v1/price-service-lines`;
-            const pslRes = await fetch(pslUrl, {
-              method: 'POST',
-              headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ case_id, service_lines: serviceLineInputs, ...(partialDestination ? { provisional_destination_quote: true } : {}) }),
-            });
+            const pricing = await requestPackagePricing(pslUrl, authHeader,
+              { case_id, service_lines: serviceLineInputs, ...(partialDestination ? { provisional_destination_quote: true } : {}) }, serviceLineInputs);
+            if (partialDestination) {
+              if (pricing.error) throw pricing.error;
+              if (pricing.data === null) throw new Error(`Partial destination service pricing failed (${pricing.status})`);
+              assertPartialServiceResponse(pricing.data, serviceLineInputs.map(sl => sl.id));
+              if (pricing.failure) throw new Error(`Partial destination service response incomplete or invalid (${pricing.failure})`);
+            }
 
             const idToServiceKey = new Map(serviceLineInputs.map(sl => [sl.id, sl.service]));
 
-            if (pslRes.ok) {
-              const pslData = await pslRes.json();
-              if (partialDestination) assertPartialServiceResponse(pslData, serviceLineInputs.map(sl => sl.id));
-              const pricedLines = pslData?.data?.priced_lines || [];
-              const firmLines: any[] = [];
-              for (const pl of pricedLines) {
-                // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
-                if (pl.source === 'fee_rule_skipped') continue;
-                const serviceKey = idToServiceKey.get(pl.id) || pl.id;
-                const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
-                const price = provisionalServicePrice(pl.rate, pl.source);
-                firmLines.push(canonicalizeLine({
-                  category: serviceKey,
-                  label: label,
-                  amount: price.amount,
-                  currency: pl.currency || 'XOF',
-                  type: 'service_package',
-                  ...(partialDestination && isInternalFeeServiceKey(serviceKey, feeLineCodes) ? { bloc: INTERNAL_FEE_BLOC } : {}),
-                  source: pl.air_handling ? airHandlingSource(pl.air_handling) : partialDestination ? partialServiceSource(pl, price.sourceType)
-                    : { type: price.sourceType, reference: 'LOT4-provisional-firm', confidence: pl.confidence ?? 0 },
-                  quantity: partialDestination && pl.quantity_used === null ? null : pl.quantity_used ?? 1,
-                  unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
-                  explanation: pl.explanation || '',
-                }, { origin_layer: 'package_enrichment' }));
-              }
-              engineResponse.lines = firmLines;
-              console.log(`[PROVISIONAL-DDP-GUARD] Merged ${firmLines.length} firm service lines`);
-            } else {
-              if (partialDestination) throw new Error(`Partial destination service pricing failed (${pslRes.status})`);
-              console.warn(`[PROVISIONAL-DDP-GUARD] price-service-lines failed (${pslRes.status})`);
+            const pricedLines = pricing.priced;
+            const firmLines: any[] = [];
+            for (const pl of pricedLines) {
+              // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
+              if (pl.source === 'fee_rule_skipped') continue;
+              const serviceKey = idToServiceKey.get(pl.id) || pl.id;
+              const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
+              const price = provisionalServicePrice(pl.rate, pl.source);
+              firmLines.push(reserveForeignCurrencyLine(canonicalizeLine({
+                category: serviceKey,
+                label: label,
+                amount: price.amount,
+                currency: pl.currency,
+                type: 'service_package',
+                ...(partialDestination && isInternalFeeServiceKey(serviceKey, feeLineCodes) ? { bloc: INTERNAL_FEE_BLOC } : {}),
+                source: pl.air_handling ? airHandlingSource(pl.air_handling) : partialDestination ? partialServiceSource(pl, price.sourceType)
+                  : { type: price.sourceType, reference: 'LOT4-provisional-firm', confidence: pl.confidence ?? 0 },
+                quantity: pl.quantity_used ?? null,
+                unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
+                explanation: pl.explanation || '',
+              }, { origin_layer: 'package_enrichment' })));
             }
+            // Lot 2.2 bis (T5) : un service sans réponse reste visible, à confirmer, jamais perdu.
+            for (const missing of pricing.unanswered) {
+              firmLines.push(canonicalizeLine(unavailableServiceLine(missing.service,
+                feeLineLabels.get(missing.service) || SERVICE_KEY_LABELS[missing.service] || missing.service, pricing.failure!), { origin_layer: 'package_enrichment' }));
+            }
+            engineResponse.lines = firmLines;
+            console.log(`[PROVISIONAL-DDP-GUARD] Merged ${firmLines.length} firm service lines`);
           }
         }
 
-        // Add explicit reserve line (non-monetary, amount=0, not included in totals)
+        // Add explicit reserve line (no amount — unknown is not zero, T4 — never included in totals)
         engineResponse.lines.push({
           category: 'CUSTOMS_RESERVE',
           label: partialDestination ? 'Droits et taxes à confirmer après revue des données douanières' : 'Droits et taxes à confirmer après réception de la valeur marchandise',
-          amount: 0,
+          amount: null,
           currency: 'XOF',
           type: 'provisional_reserve',
           // Lot 4-A: aligned source.type on canonical TO_CONFIRM signal so QQM guards
@@ -3416,9 +3461,8 @@ Deno.serve(async (req) => {
         let provHonoraires = 0;
         let provOperationnel = 0;
         for (const line of engineResponse.lines) {
-          if (line.type === 'provisional_reserve') continue;
-          if (partialDestination && isToConfirmLine(line)) continue;
-          const amount = Number(line?.amount) || 0;
+          // Lot 2.2 bis (T3) : réserves et autres devises ne pèsent rien, dans tous les modes.
+          const amount = confirmedXofAmount(line);
           const cat = String(line?.category || '').trim().toUpperCase();
           if (partialDestination ? isInternalFeeServiceKey(cat, feeLineCodes) : EXPORT_HONORAIRES_KEYS.has(cat)) {
             provHonoraires += amount;
@@ -3469,7 +3513,8 @@ Deno.serve(async (req) => {
             container_count: Array.isArray(inputs.containers)
               ? inputs.containers.reduce((s: number, c: any) => s + Number(c?.quantity ?? 1), 0)
               : null,
-            weight_kg: inputs.cargoWeight || null,
+            // Lot 2.2 bis (T2) : inputs.cargoWeight est en tonnes, le contexte tarifaire en kilogrammes.
+            weight_kg: inputs.cargoWeight ? inputs.cargoWeight * 1000 : null,
             caf_value: null,
             destination_city: inputs.finalDestination || null,
             destination_country: null,
@@ -3480,70 +3525,73 @@ Deno.serve(async (req) => {
           };
 
           const pslUrl = `${supabaseUrl}/functions/v1/price-service-lines`;
-          const pslRes = await fetch(pslUrl, {
-            method: 'POST',
-            headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              case_id,
-              service_lines: serviceLineInputs,
-              pricing_context_override: pricingCtxOverride,
-            }),
-          });
+          const pricing = await requestPackagePricing(pslUrl, authHeader, {
+            case_id,
+            service_lines: serviceLineInputs,
+            pricing_context_override: pricingCtxOverride,
+          }, serviceLineInputs);
 
           const idToServiceKey = new Map(serviceLineInputs.map(sl => [sl.id, sl.service]));
 
-          if (pslRes.ok) {
-            const pslData = await pslRes.json();
-            const pricedLines = pslData?.data?.priced_lines || [];
-            const exportLines: any[] = [];
-            for (const pl of pricedLines) {
-              // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
-              if (pl.source === 'fee_rule_skipped') continue;
-              const serviceKey = idToServiceKey.get(pl.id) || pl.id;
-              const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
-              exportLines.push(canonicalizeLine({
-                category: serviceKey,
-                label: label,
-                amount: pl.rate ?? 0,
-                currency: pl.currency || 'XOF',
-                type: 'service_package',
-                bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
-                source: { type: pl.source || 'price-service-lines', reference: 'P5-export', confidence: pl.confidence ?? 0 },
-                quantity: pl.quantity_used ?? 1,
-                unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
-                explanation: pl.explanation || '',
-              }, { origin_layer: 'package_enrichment' }));
-            }
-            engineResponse.lines = exportLines;
-
-            // ═══ EXPORT-GUARD: Recalculate totals with Option A classification ═══
-            const exportClassification = classifyExportTotals(exportLines);
-            engineResponse.totals = {
-              honoraires: exportClassification.honoraires,
-              debours: exportClassification.debours, // always 0
-              operationnel: exportClassification.operationnel,
-            };
-            console.log(`[EXPORT-GUARD] Mono-lot: classification — honoraires=${exportClassification.honoraires}, operationnel=${exportClassification.operationnel}, debours=0`);
-
-            // Build tariffSources from export lines
-            const sourceMap = new Map<string, any>();
-            for (const line of exportLines) {
-              if (line.source?.reference && line.source?.type !== 'TO_CONFIRM') {
-                const key = `${line.source.type}_${line.source.reference}`;
-                sourceMap.set(key, {
-                  type: line.source.type,
-                  reference: line.source.reference,
-                  table: line.source.table || line.source.type,
-                  confidence: line.source.confidence,
-                });
-              }
-            }
-            tariffSources = Array.from(sourceMap.values());
-
-            console.log(`[EXPORT-GUARD] Mono-lot: merged ${pricedLines.length} export priced service lines`);
-          } else {
-            console.warn(`[EXPORT-GUARD] Mono-lot: price-service-lines failed (${pslRes.status}), export pricing will have 0 lines`);
+          const pricedLines = pricing.priced;
+          const exportLines: any[] = [];
+          for (const pl of pricedLines) {
+            // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
+            if (pl.source === 'fee_rule_skipped') continue;
+            const serviceKey = idToServiceKey.get(pl.id) || pl.id;
+            const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
+            // Lot 2.2 bis (T4) : tarif inconnu = montant absent et réserve, comme en multi-lot. Un zéro tarifé reste zéro.
+            const price = provisionalServicePrice(pl.rate, pl.source);
+            const unknownNote = pl.explanation || `${label} : montant à confirmer.`;
+            exportLines.push(reserveForeignCurrencyLine(canonicalizeLine({
+              category: serviceKey,
+              label: label,
+              amount: price.amount,
+              currency: pl.currency,
+              type: 'service_package',
+              bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
+              source: price.amount === null
+                ? { type: 'TO_CONFIRM', reference: `P5-export:${pl.source || 'price-service-lines'}`, confidence: 0, note: unknownNote }
+                : { type: price.sourceType, reference: 'P5-export', confidence: pl.confidence ?? 0 },
+              ...(price.amount === null ? { notes: unknownNote } : {}),
+              quantity: pl.quantity_used ?? null,
+              unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
+              explanation: pl.explanation || '',
+            }, { origin_layer: 'package_enrichment' })));
           }
+          // Lot 2.2 bis (T5) : un service sans réponse reste visible, à confirmer, jamais perdu.
+          for (const missing of pricing.unanswered) {
+            exportLines.push(canonicalizeLine(unavailableServiceLine(missing.service,
+              feeLineLabels.get(missing.service) || SERVICE_KEY_LABELS[missing.service] || missing.service, pricing.failure!,
+              isInternalFeeServiceKey(missing.service, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined), { origin_layer: 'package_enrichment' }));
+          }
+          engineResponse.lines = exportLines;
+
+          // ═══ EXPORT-GUARD: Recalculate totals with Option A classification ═══
+          const exportClassification = classifyExportTotals(exportLines);
+          engineResponse.totals = {
+            honoraires: exportClassification.honoraires,
+            debours: exportClassification.debours, // always 0
+            operationnel: exportClassification.operationnel,
+          };
+          console.log(`[EXPORT-GUARD] Mono-lot: classification — honoraires=${exportClassification.honoraires}, operationnel=${exportClassification.operationnel}, debours=0`);
+
+          // Build tariffSources from export lines
+          const sourceMap = new Map<string, any>();
+          for (const line of exportLines) {
+            if (line.source?.reference && !isToConfirmLine(line)) {
+              const key = `${line.source.type}_${line.source.reference}`;
+              sourceMap.set(key, {
+                type: line.source.type,
+                reference: line.source.reference,
+                table: line.source.table || line.source.type,
+                confidence: line.source.confidence,
+              });
+            }
+          }
+          tariffSources = Array.from(sourceMap.values());
+
+          console.log(`[EXPORT-GUARD] Mono-lot: merged ${pricedLines.length} export priced service lines`);
         }
       } else {
       // ═══ Standard import/transit path (unchanged) ═══
@@ -3570,6 +3618,7 @@ Deno.serve(async (req) => {
         ...(hsTaxEstimate?.eligible ? { hsEstimate: { enabled: true, exemptionsReviewed: true, caseId: case_id } } : {}),
         ...(customsBasis ? {customsBasisRef:{caseId:case_id,id:customsBasis.id}} : {}),
         articlesDetail: inputs.articlesDetail,
+        ...(isOperatorHsDecision(facts) ? { hsCodeOperatorDecision: true } : {}),
         regimeCode: inputs.regimeCode || undefined,
         freightAmount: inputs.freightCost,
         freightCurrency: inputs.freightCurrency,
@@ -3635,7 +3684,7 @@ Deno.serve(async (req) => {
       const rawLines = engineResponse.lines;
       const sourceMap = new Map<string, any>();
       for (const line of rawLines) {
-        if (line.source?.reference && line.source?.type !== 'TO_CONFIRM') {
+        if (line.source?.reference && !isToConfirmLine(line)) {
           const key = `${line.source.type}_${line.source.reference}`;
           sourceMap.set(key, {
             type: line.source.type,
@@ -3665,8 +3714,10 @@ Deno.serve(async (req) => {
             effectiveKeys.filter(k => !coveredKeys.has(k)),
           );
           // H2-c2 : voir le bloc multi-lot — lignes d'honoraires actives ajoutées.
+          // Lot 2.2 bis (T1) : un honoraire retiré par l'opérateur n'est jamais réintroduit.
+          const removedFeeCodes = resolveExplicitlyRemovedServiceKeys(readOverridesFromFacts(facts || [], feeLineCodes));
           for (const code of feeLineCodes) {
-            if (!coveredKeys.has(code) && !missingKeys.includes(code)) missingKeys.push(code);
+            if (!removedFeeCodes.has(code) && !coveredKeys.has(code) && !missingKeys.includes(code)) missingKeys.push(code);
           }
 
           console.log(
@@ -3686,94 +3737,73 @@ Deno.serve(async (req) => {
             }));
 
             const pslUrl = `${supabaseUrl}/functions/v1/price-service-lines`;
-            const pslRes = await fetch(pslUrl, {
-              method: 'POST',
-              headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ case_id, service_lines: serviceLineInputs,
-                ...(partialDestination ? { provisional_destination_quote: true } : {}),
-                ...(inputs.imoGoodsPlan ? { pricing_context_override: { imo_facts: imoGoodsFeeFacts(inputs.imoGoodsPlan) } } : {}),
-              }),
-            });
+            const pricing = await requestPackagePricing(pslUrl, authHeader, { case_id, service_lines: serviceLineInputs,
+              ...(partialDestination ? { provisional_destination_quote: true } : {}),
+              ...(inputs.imoGoodsPlan ? { pricing_context_override: { imo_facts: imoGoodsFeeFacts(inputs.imoGoodsPlan) } } : {}),
+            }, serviceLineInputs);
+            if (partialDestination || selectedAirHandling) {
+              if (pricing.error) throw pricing.error;
+              if (pricing.data === null) throw new Error(`Partial destination service pricing failed (${pricing.status})`);
+              assertPartialServiceResponse(pricing.data, serviceLineInputs.map(sl => sl.id));
+              if (pricing.failure) throw new Error(`Partial destination service response incomplete or invalid (${pricing.failure})`);
+            }
 
             // P5.1: Build UUID→service_key lookup before consuming response
             const idToServiceKey = new Map(serviceLineInputs.map(sl => [sl.id, sl.service]));
 
-            if (pslRes.ok) {
-              const pslData = await pslRes.json();
-              if (partialDestination || selectedAirHandling) assertPartialServiceResponse(pslData, serviceLineInputs.map(sl => sl.id));
-              const pricedLines = pslData?.data?.priced_lines || [];
-              // Inject into engineResponse.lines so tariffLines picks them up
-              const engineLines = engineResponse.lines || engineResponse.quotationLines || [];
-              // STRUCTURAL_PATCH_ALLOWED (local GO 2026-10-12): newly injected P5 handling joins operational totals once.
-              let packageAirHandling = 0;
-              const xofAliases = new Set(['XOF', 'FCFA', 'CFA']);
-              const engineCurrencyIsXof = xofAliases.has(String(engineResponse.currency || 'XOF').trim().toUpperCase());
-              for (const pl of pricedLines) {
-                // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
-                if (pl.source === 'fee_rule_skipped') continue;
-                const serviceKey = idToServiceKey.get(pl.id) || pl.id;
-                const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
-                // STRUCTURAL_PATCH_ALLOWED (local GO 2026-10-10): P5 unknown prices keep the existing reserve contract.
-                const price = provisionalServicePrice(pl.rate, pl.source);
-                const packageLine = canonicalizeLine({
-                  category: serviceKey,
-                  label: label,
-                  amount: price.amount,
-                  currency: pl.currency || 'XOF',
-                  type: 'service_package',
-                  bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
-                  source: pl.air_handling ? airHandlingSource(pl.air_handling) : partialDestination ? partialServiceSource(pl, price.sourceType)
-                    : { type: price.sourceType, reference: 'P5', confidence: pl.confidence ?? 0 },
-                  quantity: partialDestination && pl.quantity_used === null ? null : pl.quantity_used ?? 1,
-                  unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
-                  explanation: pl.explanation || '',
-                }, { origin_layer: 'package_enrichment' });
-                engineLines.push(
-                  isLocalTransportRateSource(pl.source)
-                    ? withLocalTransportDebours(packageLine)
-                    : packageLine,
-                );
-                if (serviceKey === 'AIR_HANDLING' && !isInternalFeeServiceKey(serviceKey, feeLineCodes) &&
-                    !isLocalTransportRateSource(pl.source) && !isToConfirmLine(packageLine) &&
-                    engineCurrencyIsXof && xofAliases.has(String(packageLine.currency).trim().toUpperCase()) &&
-                    typeof price.amount === 'number' && price.amount > 0) {
-                  packageAirHandling += price.amount;
-                }
-              }
-              // Update engineResponse.lines so downstream tariffLines = engineResponse.lines picks them up
-              engineResponse.lines = engineLines;
-              console.log(`[P5] Mono-lot: merged ${pricedLines.length} priced service lines`);
-
-              // ═══ HONORAIRES-1 : honoraires internes servis par la couche package ═══
-              // Voir le bloc multi-lot : mêmes règles, mêmes champs (honoraires, dap, ddp).
-              if (engineResponse.totals && typeof engineResponse.totals === 'object') {
-                const packageInternalFees = sumFirmInternalFeePackageLines(engineLines, feeLineCodes);
-                if (packageInternalFees > 0) {
-                  const t = engineResponse.totals as Record<string, unknown>;
-                  for (const field of ['honoraires', 'dap', 'ddp']) {
-                    if (typeof t[field] === 'number' && Number.isFinite(t[field] as number)) {
-                      t[field] = (t[field] as number) + packageInternalFees;
-                    }
-                  }
-                  console.log(`[HONORAIRES-1] Mono-lot: honoraires package ajoutés aux totaux — ${packageInternalFees}`);
-                }
-                if (packageAirHandling > 0) {
-                  const t = engineResponse.totals as Record<string, unknown>;
-                  for (const field of ['operationnel', 'dap', 'ddp']) {
-                    if (typeof t[field] === 'number' && Number.isFinite(t[field] as number)) {
-                      t[field] = (t[field] as number) + packageAirHandling;
-                    }
-                  }
-                }
-              }
-            } else {
-              if (partialDestination || selectedAirHandling) throw new Error(`Partial destination service pricing failed (${pslRes.status})`);
-              console.warn(`[P5] price-service-lines failed (${pslRes.status}), continuing with engine lines only`);
+            const pricedLines = pricing.priced;
+            // Inject into engineResponse.lines so tariffLines picks them up
+            const engineLines = engineResponse.lines || engineResponse.quotationLines || [];
+            for (const pl of pricedLines) {
+              // H2-c2 : ligne d'honoraires conditionnelle non applicable au dossier — absente du devis.
+              if (pl.source === 'fee_rule_skipped') continue;
+              const serviceKey = idToServiceKey.get(pl.id) || pl.id;
+              const label = feeLineLabels.get(serviceKey) || SERVICE_KEY_LABELS[serviceKey] || serviceKey;
+              // STRUCTURAL_PATCH_ALLOWED (local GO 2026-10-10): P5 unknown prices keep the existing reserve contract.
+              const price = provisionalServicePrice(pl.rate, pl.source);
+              const packageLine = reserveForeignCurrencyLine(canonicalizeLine({
+                category: serviceKey,
+                label: label,
+                amount: price.amount,
+                currency: pl.currency,
+                type: 'service_package',
+                bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
+                source: pl.air_handling ? airHandlingSource(pl.air_handling) : partialDestination ? partialServiceSource(pl, price.sourceType)
+                  : { type: price.sourceType, reference: 'P5', confidence: pl.confidence ?? 0,
+                      ...(price.amount === null ? { note: pl.explanation || `${label} : montant à confirmer.` } : {}) },
+                quantity: pl.quantity_used ?? null,
+                unit: pl.unit_used ?? PACKAGE_SERVICE_DEFAULT_UNITS[serviceKey] ?? 'forfait',
+                explanation: pl.explanation || '',
+              }, { origin_layer: 'package_enrichment' }));
+              engineLines.push(
+                isLocalTransportRateSource(pl.source)
+                  ? withLocalTransportDebours(packageLine)
+                  : packageLine,
+              );
             }
+            // Lot 2.2 bis (T5) : un service sans réponse reste visible, à confirmer, jamais perdu.
+            for (const missing of pricing.unanswered) {
+              engineLines.push(canonicalizeLine(unavailableServiceLine(missing.service,
+                feeLineLabels.get(missing.service) || SERVICE_KEY_LABELS[missing.service] || missing.service, pricing.failure!,
+                isInternalFeeServiceKey(missing.service, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined), { origin_layer: 'package_enrichment' }));
+            }
+            if (pricing.failure) console.warn(`[P5] Mono-lot: ${pricing.unanswered.length} service(s) à confirmer — ${pricing.failure}`, pricing.error);
+            // Update engineResponse.lines so downstream tariffLines = engineResponse.lines picks them up
+            engineResponse.lines = engineLines;
+            console.log(`[P5] Mono-lot: merged ${pricedLines.length} priced service lines`);
+
+            // ═══ HONORAIRES-1 : honoraires internes servis par la couche package ═══
+            // Voir le bloc multi-lot : mêmes règles, mêmes champs (honoraires, dap, ddp).
+            // Lot 2.2 bis (T7) : toute autre prestation ferme du package — et plus seulement le
+            // handling aérien (GO local 2026-10-12) — rejoint l'opérationnel, une seule fois.
+            const t = engineResponse.totals = packageTotalsTarget(engineResponse.totals);
+            addPackageAmount(t, 'honoraires', sumFirmInternalFeePackageLines(engineLines, feeLineCodes));
+            addPackageAmount(t, 'operationnel', sumFirmPackageServiceLines(engineLines, feeLineCodes));
           }
         } catch (p5Error) {
-          if (partialDestination || selectedAirHandling) throw p5Error;
-          console.warn('[P5] Package enrichment failed, continuing:', p5Error);
+          // Lot 2.2 bis (T5) : un enrichissement interrompu ne peut pas produire un calcul « réussi ».
+          console.error('[P5] Package enrichment failed:', p5Error);
+          throw p5Error;
         }
       }
       } // end else (standard import/transit path)
@@ -3812,16 +3842,7 @@ Deno.serve(async (req) => {
                   const alias = padAliasRows[0];
                   console.log(`[PAD-ALIAS] Multiple aliases same category: "${inputs.cargoDescription}" → ${alias.pad_category} (${padAliasRows.length} aliases)`);
                   // Lookup tarif in port_tariffs
-                  const { data: padTariffRow } = await serviceClient
-                    .from('port_tariffs')
-                    .select('amount, unit, classification')
-                    .eq('provider', 'PAD')
-                    .eq('category', 'DROIT_PASSAGE')
-                    .eq('operation_type', 'IMPORT')
-                    .eq('cargo_type', 'CONTENEUR')
-                    .eq('classification', alias.pad_category)
-                    .eq('is_active', true)
-                    .maybeSingle();
+                  const padTariffRow = await readCurrentPadTariff(serviceClient, alias.pad_category);
 
                   if (padTariffRow && padTariffRow.amount != null) {
                     inputs.padCategory = alias.pad_category;
@@ -3835,16 +3856,7 @@ Deno.serve(async (req) => {
                 console.log(`[PAD-ALIAS] Match: "${inputs.cargoDescription}" → ${alias.pad_category} via alias bl_term="${alias.bl_term}"`);
 
                 // Lookup tarif in port_tariffs
-                const { data: padTariffRow } = await serviceClient
-                  .from('port_tariffs')
-                  .select('amount, unit, classification')
-                  .eq('provider', 'PAD')
-                  .eq('category', 'DROIT_PASSAGE')
-                  .eq('operation_type', 'IMPORT')
-                  .eq('cargo_type', 'CONTENEUR')
-                  .eq('classification', alias.pad_category)
-                  .eq('is_active', true)
-                  .maybeSingle();
+                const padTariffRow = await readCurrentPadTariff(serviceClient, alias.pad_category);
 
                 if (padTariffRow && padTariffRow.amount != null) {
                   inputs.padCategory = alias.pad_category;
@@ -4016,7 +4028,7 @@ Deno.serve(async (req) => {
             console.log(`[PAD-GAP] Gap pricing.pad_category déjà ouvert (id=${existingGap.id}) — skip`);
           }
 
-          // Ligne placeholder TO_CONFIRM (amount=0, non comptée comme tarif confirmé)
+          // Ligne placeholder TO_CONFIRM (montant absent — inconnu n'est pas zéro, T4 —, non comptée comme tarif confirmé)
           // Garde-fou: vérifier qu'une ligne PAD placeholder n'existe pas déjà
           const engineLines = engineResponse.lines || engineResponse.quotationLines || [];
           const hasExistingPadPlaceholder = engineLines.some(
@@ -4027,11 +4039,11 @@ Deno.serve(async (req) => {
               category: 'PAD_DROIT_PASSAGE',
               label: 'Droit de passage PAD — catégorie à déterminer',
               description: 'Taxe de port PAD non résolue — en attente de classification marchandise',
-              amount: 0,
+              amount: null,
               currency: 'FCFA',
               unit: 'tonne',
-              quantity: inputs.cargoWeight || 0,
-              unitPrice: 0,
+              quantity: inputs.cargoWeight || null,
+              unitPrice: null,
               source: {
                 type: 'TO_CONFIRM',
                 reference: 'Classification PAD requise — gap bloquant ouvert',
@@ -4094,7 +4106,7 @@ Deno.serve(async (req) => {
             try {
               const { data: commTemplates, error: commTemplateError } = await serviceClient
                 .from('carrier_billing_templates')
-                .select('carrier, charge_code, charge_name, calculation_method, default_amount, currency, operation_type, evidence_level, is_active, source_documents, base_reference, notes')
+                .select('carrier, charge_code, charge_name, calculation_method, default_amount, currency, operation_type, evidence_level, is_active, effective_date, source_documents, base_reference, notes')
                 .eq('carrier', 'CMA_CGM')
                 .eq('charge_code', 'COMM')
                 .eq('is_active', true)
@@ -4137,7 +4149,15 @@ Deno.serve(async (req) => {
             }
           }
         } else {
-          console.warn(`[PAD] cargo.pad_rate set but cargoWeight=0 — skipping droit de passage`);
+          // Lot 2.2 bis (T2/T4) : poids inconnu, la redevance reste visible et sans montant.
+          console.warn(`[PAD] cargo.pad_rate set but cargoWeight=0 — droit de passage à confirmer`);
+          engineResponse.lines = [...(engineResponse.lines || engineResponse.quotationLines || []), canonicalizeLine({
+            category: 'PAD_DROIT_PASSAGE', label: `Droit de passage PAD ${inputs.padCategory}`,
+            description: `Droit de passage PAD ${inputs.padCategory} — poids à confirmer`,
+            amount: null, currency: 'FCFA', unit: 'tonne', quantity: null, unitPrice: inputs.padRateFcfaPerTon,
+            source: { type: 'TO_CONFIRM', reference: 'PAD_POIDS_INCONNU', confidence: 0, note: 'Redevance PAD à la tonne : poids inconnu, montant à confirmer.' },
+            isEditable: false,
+          }, { origin_layer: 'enrichment_pad' })];
         }
       }
 
@@ -4286,7 +4306,7 @@ Deno.serve(async (req) => {
               // Lookup rate in terminal_tariff_codes
               const { data: tariffRow } = await serviceClient
                 .from('terminal_tariff_codes')
-                .select('code, amount_per_unit, unit_basis, currency, evidence_level, source_document')
+                .select('code, amount_per_unit, unit_basis, currency, evidence_level, source_document, effective_date')
                 .eq('code', storageCodeP1)
                 .eq('period', 'P1')
                 .eq('tariff_type', 'storage')
@@ -4294,38 +4314,37 @@ Deno.serve(async (req) => {
                 .maybeSingle();
 
               if (tariffRow && tariffRow.amount_per_unit > 0) {
-                // Map evidence_level to runtime source.type format
-                const evidenceMap: Record<string, string> = {
-                  'official': 'OFFICIAL',
-                  'to_confirm': 'TO_CONFIRM',
-                  'observed': 'OBSERVED',
-                };
-                const sourceType = evidenceMap[tariffRow.evidence_level] || 'TO_CONFIRM';
-
+                // Lot 2.2 bis (T9) : le taux peut être officiel, la durée de séjour est une hypothèse.
+                // La provision garde son montant, son taux et sa preuve, mais reste une réserve tant
+                // qu'une décision humaine explicite ne l'a pas validée : elle n'entre dans aucun total.
+                const tariffDated = isTariffInForce(tariffRow, new Date().toISOString().slice(0, 10));
                 const weightTonnes = inputs.cargoWeight;
                 const provisionDays = 3;
                 const provisionAmount = Math.round(tariffRow.amount_per_unit * weightTonnes * provisionDays);
                 const weightFormatted = weightTonnes % 1 === 0 ? `${weightTonnes}` : weightTonnes.toFixed(1);
 
                 const engineLines = engineResponse.lines || engineResponse.quotationLines || [];
-                engineLines.push(canonicalizeLine({
+                engineLines.push(canonicalizeLine(reserveLine({
                   category: 'TERMINAL_STORAGE_PROVISION_ESTIMATE',
                   label: 'Provision estimative magasinage terminal Dakar Terminal (hyp. 3j P1)',
                   description: `Provision estimative magasinage Dakar Terminal — Désignation: ${matchedDesignation.designation_label} — Taux P1 (code ${storageCodeP1}): ${tariffRow.amount_per_unit} FCFA/T/j × ${weightFormatted} T × ${provisionDays}j — Match: ${matchSource} — Caractère estimatif, non contractuel`,
                   amount: provisionAmount,
-                  currency: 'FCFA',
+                  currency: isXofCurrency(tariffRow.currency) ? 'FCFA' : tariffRow.currency,
                   unit: 'tonne',
                   quantity: weightTonnes,
                   unitPrice: tariffRow.amount_per_unit,
                   source: {
-                    type: sourceType,
-                    reference: tariffRow.source_document || 'Grille Officielle Dakar Terminal 2014',
-                    confidence: 0.5,
+                    type: 'ESTIMATE',
+                    reference: tariffRow.source_document || 'Grille Dakar Terminal — document source non renseigné',
+                    evidence_level: tariffRow.evidence_level ?? null,
+                    effective_date: tariffRow.effective_date ?? null,
+                    hypotheses: { days: provisionDays, period: 'P1', weight_tonnes: weightTonnes, designation: matchedDesignation.designation_label },
+                    firm_eligible: false,
                   },
                   isEditable: true,
-                }, { origin_layer: 'enrichment_terminal_storage' }));
+                }, 'ESTIMATE_NOT_VALIDATED', `Estimation non ferme : ${provisionAmount} ${tariffRow.currency || 'FCFA'} (${tariffRow.amount_per_unit}/T/j × ${weightFormatted} T × ${provisionDays} j supposés). Exclue du total jusqu'à validation humaine explicite.${tariffDated ? '' : " Date d'effet du tarif non établie ou non atteinte."}`), { origin_layer: 'enrichment_terminal_storage' }));
                 engineResponse.lines = engineLines;
-                console.log(`[TERMINAL_STORAGE] Provision P1: ${provisionAmount} FCFA — designation="${matchedDesignation.designation_label}" code=${storageCodeP1} rate=${tariffRow.amount_per_unit} weight=${weightFormatted}T days=${provisionDays} evidence=${sourceType} match=${matchSource}`);
+                console.log(`[TERMINAL_STORAGE] Provision P1: ${provisionAmount} FCFA — designation="${matchedDesignation.designation_label}" code=${storageCodeP1} rate=${tariffRow.amount_per_unit} weight=${weightFormatted}T days=${provisionDays} evidence=${tariffRow.evidence_level} match=${matchSource}`);
               } else {
                 console.warn(`[TERMINAL_STORAGE] No P1 tariff found for code ${storageCodeP1} — skipping`);
               }
@@ -4510,7 +4529,7 @@ ${JSON.stringify(refPayload)}`;
           try {
             const { data: carrierTemplates, error: carrierTemplatesError } = await serviceClient
               .from('carrier_billing_templates')
-              .select('carrier, charge_code, charge_name, calculation_method, default_amount, currency, operation_type, evidence_level, is_active, is_variable, base_reference, source_documents, notes')
+              .select('carrier, charge_code, charge_name, calculation_method, default_amount, currency, operation_type, evidence_level, is_active, is_variable, effective_date, base_reference, source_documents, notes')
               .eq('carrier', carrierForEnrichment)
               .eq('is_active', true)
               .in('operation_type', ['IMPORT', 'ALL']);
@@ -4537,7 +4556,8 @@ ${JSON.stringify(refPayload)}`;
             const getCntCount = (): number =>
               enrichContainers.reduce((s: number, c: { type: string; quantity: number }) => s + c.quantity, 0);
 
-            for (const t of (carrierTemplates || [])) {
+            // Lot 2.2 bis (T8) : seule la version en vigueur d'un frais est retenue, une seule fois.
+            for (const { charge: t, reason: periodIssue } of selectCurrentCarrierCharges(carrierTemplates || [], new Date().toISOString().slice(0, 10))) {
               const chargeCode = String(t.charge_code || '').trim().toUpperCase();
               const car = normalizeCarrierCode(t.carrier);
               const method = String(t.calculation_method || '').trim().toUpperCase();
@@ -4547,8 +4567,8 @@ ${JSON.stringify(refPayload)}`;
               const amtRaw = t.default_amount;
               const amt = Number(amtRaw ?? NaN);
               const amtMissing = amtRaw === null || amtRaw === undefined || !Number.isFinite(amt) || amt <= 0;
-              const cur = String(t.currency || 'XOF').trim().toUpperCase();
-              const isXof = cur === 'XOF' || cur === 'FCFA';
+              const cur = String(t.currency ?? 'XOF').trim().toUpperCase();
+              const isXof = isXofCurrency(cur);
               const categoryKey = `${car}_${chargeCode}`;
 
               // SKIP 1 — CMA_CGM/COMM: handled by Phase 3 PAD commission
@@ -4577,7 +4597,8 @@ ${JSON.stringify(refPayload)}`;
               }
 
               // Determine line type and amount
-              let lineAmt = 0;
+              // Lot 2.2 bis (T4) : un frais non établi n'a pas de montant ; il n'est pas à zéro.
+              let lineAmt: number | null = null;
               let srcType: string;
               let toConfirmReason: string | null = null;
 
@@ -4593,10 +4614,13 @@ ${JSON.stringify(refPayload)}`;
               } else if (!isOfficialEvl) {
                 srcType = 'TO_CONFIRM';
                 toConfirmReason = `evidence_level="${evl}" (hors official/validated_internal)`;
+              } else if (periodIssue) {
+                srcType = 'TO_CONFIRM';
+                toConfirmReason = `${periodIssue} (date d'effet : ${t.effective_date ?? 'absente'})`;
               } else if (!isXof) {
                 // Foreign currency — no conversion in run-pricing
                 srcType = 'TO_CONFIRM';
-                toConfirmReason = `currency="${cur}" — conversion non disponible dans run-pricing`;
+                toConfirmReason = `currency="${cur}" — montant d'origine ${amt} ${cur}, conversion non disponible dans run-pricing`;
               } else {
                 // Firm candidate: official/validated_internal + XOF/FCFA + amount > 0 + !is_variable
                 switch (method) {
@@ -4661,16 +4685,22 @@ ${JSON.stringify(refPayload)}`;
                 isEditable: srcType === 'TO_CONFIRM',
               }, { origin_layer: 'enrichment_carrier_charges' }));
 
-              console.log(`[CARRIER-ENRICH] ${car}/${chargeCode} → ${srcType}${lineAmt > 0 ? ` ${lineAmt} ${isXof ? 'XOF' : cur}` : (toConfirmReason ? ` (${toConfirmReason})` : '')}`);
+              console.log(`[CARRIER-ENRICH] ${car}/${chargeCode} → ${srcType}${lineAmt !== null ? ` ${lineAmt} ${isXof ? 'XOF' : cur}` : (toConfirmReason ? ` (${toConfirmReason})` : '')}`);
             }
 
             engineResponse.lines = enrichLines;
           } catch (carrierEnrichErr) {
-            console.warn('[CARRIER-ENRICH] Non-blocking error:', String(carrierEnrichErr));
+            // Lot 2.2 bis (T5) : frais armateur illisibles ≠ aucun frais armateur.
+            console.warn('[CARRIER-ENRICH] Frais armateur à confirmer:', String(carrierEnrichErr));
+            engineResponse.lines = [...(engineResponse.lines || engineResponse.quotationLines || []), canonicalizeLine(
+              unavailableServiceLine(`${carrierForEnrichment}_CHARGES`, 'Frais de la compagnie maritime', 'barème armateur illisible'),
+              { origin_layer: 'enrichment_carrier_charges' })];
           }
         }
       }
 
+      // Lot 2.2 bis (T5) : panne totale du chiffrage = échec, jamais un calcul « réussi » à zéro.
+      assertSomethingPriced(engineResponse.lines || engineResponse.quotationLines);
     } catch (engineError: any) {
       console.error("Pricing engine error:", engineError);
 
@@ -4999,6 +5029,10 @@ ${JSON.stringify(refPayload)}`;
         firmTotalPolicy: previous?.firmTotalPolicy ?? "all_included",
       };
     }
+    // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis), T5/T6/T9 : un calcul avec
+    // postes réservés n'est jamais présenté comme ferme et complet ; les motifs déjà posés restent.
+    const reservedQualification = qualifyReservedLines((outputsJson as { quoteQualification?: unknown }).quoteQualification, tariffLines);
+    if (reservedQualification) (outputsJson as { quoteQualification?: unknown }).quoteQualification = reservedQualification;
     const durationMs = Date.now() - startTime;
 
     // STRUCTURAL_PATCH_ALLOWED (GO Ramzi 2026-10-16): preserve the explicit supplier

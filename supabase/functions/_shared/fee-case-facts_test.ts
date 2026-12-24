@@ -90,12 +90,12 @@ Deno.test("conteneurs illisibles : tableau vide, jamais d'invention", () => {
   assertEquals(readContainersFact(facts({})), []);
 });
 
-Deno.test("quantité de conteneur absente : 1 par défaut", () => {
+Deno.test("quantité de conteneur absente : inconnue (0), jamais 1 par défaut (lot 2.2 bis, T2)", () => {
   const containers = readContainersFact(
     facts({ "cargo.containers": { value_json: [{ type: "40HC" }] } }),
   );
 
-  assertEquals(containers, [{ type: "40HC", quantity: 1 }]);
+  assertEquals(containers, [{ type: "40HC", quantity: 0 }]);
 });
 
 Deno.test("périmètre dérivé du type de flux puis du package", () => {

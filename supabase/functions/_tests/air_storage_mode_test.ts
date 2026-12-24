@@ -1,7 +1,7 @@
 import {assertEquals} from 'https://deno.land/std@0.224.0/assert/mod.ts';
 Deno.env.set('QUOTATION_ENGINE_DISABLE_SERVE','1');
 const {generateQuotationLines}=await import('../quotation-engine/index.ts');
-const fixture={cargo_type:'FCL',provider:'PAD',free_days:15,rate_per_day:5000,rate_unit:'XOF/EVP/jour',source_document:'SYNTHETIC maritime-only franchise'};
+const fixture={cargo_type:'FCL',provider:'PAD',free_days:15,rate_per_day:5000,rate_unit:'XOF/EVP/jour',source_document:'SYNTHETIC maritime-only franchise',effective_date:'2024-01-01'};
 function db(){const reads:string[]=[];return {reads,from(table:string){reads.push(table);const data=table==='warehouse_franchise'?[fixture]:[];const chain=new Proxy({}, {get:(_target,key)=>key==='then'?(resolve:(v:unknown)=>unknown,reject:(e:unknown)=>unknown)=>Promise.resolve({data,error:null}).then(resolve,reject):()=>chain});return chain;}};}
 const request={incoterm:'DDP',finalDestination:'Dakar',cargoType:'GENERAL_CARGO',cargoWeight:.22,containers:[]};
 Deno.test('AIR: maritime franchise never supplies a free storage amount or terms',async()=>{

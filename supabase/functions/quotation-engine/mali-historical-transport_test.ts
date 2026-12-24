@@ -55,7 +55,7 @@ Deno.test("Mali : une autre ville n'est pas citée comme historique", async () =
 Deno.test("Mali : le calcul normatif par zone reste chiffré et inchangé", async () => {
   const { lines } = await quote("Bamako, Mali", [history("Bamako")], {
     mali_transport_zones: [{ zone_name: "Bamako", is_accessible: true, distance_from_dakar_km: 1000, security_level: "LOW", security_surcharge_percent: 0, estimated_transit_days: 2 }],
-    transport_rate_formula: [{ corridor: "DAKAR_MALI", container_type: "40HC", base_rate_per_km: "10", fixed_costs: "500", is_active: true }],
+    transport_rate_formula: [{ corridor: "DAKAR_MALI", container_type: "40HC", base_rate_per_km: "10", fixed_costs: "500", is_active: true, effective_date: "2024-01-01" }],
   });
   assertEquals(lines[0].source.type, "CALCULATED");
   assertEquals(lines[0].amount, 31500); // 3 × (1000 km × 10 + 500), valeurs fictives.

@@ -84,8 +84,8 @@ export function readContainersFact(
   const containers: Array<{ type: string; quantity: number }> = [];
   for (const entry of raw as Array<{ type?: unknown; quantity?: unknown }>) {
     const type = typeof entry?.type === "string" ? entry.type : "";
-    const quantity = Number(entry?.quantity ?? 1);
-    containers.push({ type, quantity: Number.isFinite(quantity) ? quantity : 1 });
+    const quantity = Number(entry?.quantity); // Lot 2.2 bis (T2) : quantité inconnue = 0, jamais 1.
+    containers.push({ type, quantity: Number.isFinite(quantity) ? quantity : 0 });
   }
   return containers;
 }

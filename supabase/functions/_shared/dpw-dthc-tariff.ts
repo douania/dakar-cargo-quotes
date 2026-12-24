@@ -369,7 +369,7 @@ export function resolveDthcContainerBasis(
     const profile = CONTAINER_PROFILES[key];
     if (!profile) return { status: "REJECTED", reason: "CONTAINER_TYPE_UNSUPPORTED" };
 
-    const quantity = Number(container?.quantity ?? 1);
+    const quantity = Number(container?.quantity ?? NaN);
     if (!Number.isFinite(quantity) || quantity <= 0) {
       return { status: "REJECTED", reason: "CONTAINER_QUANTITY_INVALID" };
     }

@@ -1,14 +1,14 @@
 # Garanties métier — couverture réelle
 
-Établi le 24 décembre 2026 sur `4723a19` (lot 2.2). Les règles sont dans
-`AGENTS.md` ; ce fichier dit seulement ce qui les protège, et ce qui manque.
+Établi le 24 décembre 2026 (lot 2.2, `bcacaec`), actualisé le même jour après la
+réalisation locale du lot 2.2 bis, **non publiée**. Les règles sont dans `AGENTS.md` ; ce fichier dit seulement ce qui les protège, et ce qui manque.
 Le mettre à jour quand un test, une protection ou un défaut change.
 
 **Statuts.** DÉMONTRÉE : comportement couvert par des preuves exécutées.
 PARTIELLE : protection présente, couverture insuffisante. DÉFAILLANTE : défaut
 réellement reproduit. NON VÉRIFIÉE : preuve insuffisante ou non exécutée.
 
-**Bilan : 0 démontrée, 5 partielles, 9 défaillantes, 1 non vérifiée.** Une
+**Bilan : 0 démontrée, 9 partielles, 5 défaillantes, 1 non vérifiée.** Une
 garantie défaillante garde des protections utiles : le statut signale au moins
 un scénario qui y échappe.
 
@@ -24,28 +24,30 @@ un scénario qui y échappe.
 - Les défauts sont prouvés dans le code. Leur survenue sur des dossiers réels
   n'est pas vérifiée : aucun accès au Cloud dans ce lot.
 
-Chemins relatifs à `supabase/functions/`. **(n)** : test ajouté au lot 2.2.
+Chemins relatifs à `supabase/functions/`. **(n)** : test ajouté au lot 2.2 ou
+2.2 bis. `pricing_amount_safety` et sa suite `pricing_amount_safety_closure`
+(B1 à B4) exécutent les vrais moteurs pour T1 à T9.
 Tx et Fx renvoient au tableau des défauts.
 
 ## Matrice
 
-### 1. Aucun montant sans source ou décision humaine — DÉFAILLANTE
+### 1. Aucun montant sans source ou décision humaine — PARTIELLE
 - **Composants, risque :** `price-service-lines`, `run-pricing`, `quotation-engine` ; montant inventé ou estimation présentée comme ferme.
 - **Protections :** tarif absent, ambigu ou sans quantité → sans montant ; historique et connaissances IA hors lignes et totaux.
-- **Preuves en CI :** `tariff_protection` (n), `partial_destination_recipe`, `hs_taxation_recipe`, `transport_rate_search`.
-- **Manque :** provision estimée comptée dans le total (T9) ; quantité inconnue remplacée par 1 pour les bases EVP, COUNT et TONNE (lu, non reproduit).
+- **Preuves en CI :** `pricing_amount_safety` (n), `tariff_protection` (n), `partial_destination_recipe`, `hs_taxation_recipe`, `transport_rate_search`.
+- **Manque :** valeur en douane répartie à parts égales entre codes HS quand le détail manque, montant annoncé « calculé » (décision métier) ; repli Mali à valeur fixe hors moteur ; barèmes réels sans date d'effet non recensés.
 
 ### 2. Inconnu, zéro, gratuit et exclu distincts — DÉFAILLANTE
 - **Composants, risque :** les mêmes, `quotation-line-status`, PDF ; un inconnu lu comme gratuit ou complet.
 - **Protections :** forfait connu à 0 conservé, tarif absent `null`, fiscalité inconnue réservée, affichage « à confirmer ».
-- **Preuves en CI :** `tariff_protection` (n), `set_case_fact_handler` (n), `hs_taxation_recipe`, `quotation-line-status`.
-- **Manque :** code HS absent traité comme exclu (T6) ; inconnu export stocké à 0 (T4) ; fait vide accepté (F1).
+- **Preuves en CI :** `pricing_amount_safety` (n), `tariff_protection` (n), `set_case_fact_handler` (n), `hs_taxation_recipe`, `quotation-line-status`.
+- **Manque :** fait vide accepté (F1) ; la copie normalisée d'une version stocke 0 pour un inconnu, avec le statut « à confirmer » conservé (lu, `snapshot-normalizer`) ; `generate-response` présente un frais Mali inconnu comme « undefined FCFA » à l'IA (lu).
 
 ### 3. Aucun service ni montant compté deux fois — PARTIELLE
 - **Composants, risque :** `run-pricing`, `commercial-totals` ; doublon entre moteur, package et honoraires.
 - **Protections :** couverture par clé canonique, totaux par couche d'origine.
-- **Preuves en CI :** `totals-calculation`, `partial_destination_recipe`, `explicit-service-removal`.
-- **Manque :** combinaisons multi-lots × honoraires × dérogations. Défaut inverse reproduit : une ligne affichée absente du total (T7).
+- **Preuves en CI :** `pricing_amount_safety` (n), `totals-calculation`, `partial_destination_recipe`, `explicit-service-removal`.
+- **Manque :** combinaisons rares de dérogations, honoraires et multi-lot ; concurrence réelle NOT_RUN.
 
 ### 4. Décision humaine jamais écrasée — DÉFAILLANTE
 - **Composants, risque :** `set-case-fact`, `build-case-puzzle`, `validate-partner-fact`, SQL `supersede_fact` ; extraction qui remplace un choix.
@@ -86,8 +88,8 @@ Tx et Fx renvoient au tableau des défauts.
 ### 10. Donnée partielle, tronquée ou en échec signalée — DÉFAILLANTE
 - **Composants, risque :** `run-pricing`, lecture d'e-mails et de pièces jointes ; résultat incomplet présenté comme complet.
 - **Protections :** mode partiel qualifié, échecs de lecture bloquants dans les parcours récents.
-- **Preuves en CI :** `partial_destination_recipe`, `hs_taxation_recipe`, `readable_case_documents`.
-- **Manque :** T5, T6, F9, F2. Lu, non reproduit : Excel coupé à 15 000 caractères alors que l'instruction annonce le contenu complet ; repli silencieux si l'IA échoue.
+- **Preuves en CI :** `pricing_amount_safety` (n), `partial_destination_recipe`, `hs_taxation_recipe`, `readable_case_documents`.
+- **Manque :** F9, F2. Lu, non reproduit : Excel coupé à 15 000 caractères alors que l'instruction annonce le contenu complet ; repli silencieux si l'IA échoue.
 
 ### 11. Aucune contamination entre dossiers — DÉFAILLANTE
 - **Composants, risque :** `build-case-puzzle`, `chat`, `learn-quotation-puzzle`, versions ; tarif ou information d'un autre client.
@@ -95,23 +97,23 @@ Tx et Fx renvoient au tableau des défauts.
 - **Preuves en CI :** `client_code_resolution`, `send_quotation_handler`, `tariff_protection`, `set_case_fact_handler` (n).
 - **Manque :** F6, F7 ; `learn-quotation-puzzle` fusionne des e-mails par début d'objet (lu).
 
-### 12. Aucun service hors du périmètre demandé — DÉFAILLANTE
+### 12. Aucun service hors du périmètre demandé — PARTIELLE
 - **Composants, risque :** `service-scope`, `run-pricing` ; facturation d'un service retiré.
 - **Protections :** retrait explicite appliqué aux lignes du moteur ; service inconnu refusé.
-- **Preuves en CI :** `explicit-service-removal`, `service-scope`, `tariff_protection` (n).
-- **Manque :** honoraire retiré puis réajouté (T1).
+- **Preuves en CI :** `pricing_amount_safety` (n), `explicit-service-removal`, `service-scope`, `tariff_protection` (n).
+- **Manque :** honoraires en export et services spéciaux peu couverts ; aucune recette connectée.
 
-### 13. Aucun cumul d'unités ou de devises incompatibles — DÉFAILLANTE
+### 13. Aucun cumul d'unités ou de devises incompatibles — PARTIELLE
 - **Composants, risque :** `run-pricing`, `commercial-totals`, `price-service-lines` ; total faux.
 - **Protections :** devise inconnue refusée ; devise client contradictoire bloquée ; poids strict en multi-lot.
-- **Preuves en CI :** `tariff_protection` (n), `thread_temporal_provenance`, `lot-containers`.
-- **Manque :** T2, T3.
+- **Preuves en CI :** `pricing_amount_safety` (n), `tariff_protection` (n), `thread_temporal_provenance`, `lot-containers`.
+- **Manque :** les tarifs négociés client n'ont pas de colonne d'unité : leur prix unitaire est lu dans l'unité de la règle du service, sans contrôle possible ; `price-service-lines` ne renvoie pas le prix unitaire : une quantité positive mais fausse ne serait pas détectée par `run-pricing` ; conteneurs de 45 pieds comptés comme des 20 pieds par certains frais portuaires (lu) ; `generate-response` libelle toutes les lignes en FCFA (lu).
 
-### 14. Source périmée ou non vérifiée jamais substituée — DÉFAILLANTE
+### 14. Source périmée ou non vérifiée jamais substituée — PARTIELLE
 - **Composants, risque :** `quotation-engine`, `price-service-lines` ; ancien tarif servi comme officiel.
 - **Protections :** validité des dérogations et honoraires ; historique consultatif ; niveaux de preuve filtrés.
-- **Preuves en CI :** `tariff_protection` (n), `mali-historical-transport`, `dpw-dthc-tariff`, `fee-rules`.
-- **Manque :** T8 ; repli Mali à valeur fixe (lu, non reproduit).
+- **Preuves en CI :** `pricing_amount_safety` (n), `tariff_protection` (n), `mali-historical-transport`, `dpw-dthc-tariff`, `fee-rules`.
+- **Manque :** barèmes réels sans date d'effet : ils passeront « à confirmer », nombre inconnu ; Relevage, Redevance et franchise testés sur données fictives seulement.
 
 ### 15. Traitement IA relié à ses sources, modèle et instructions — NON VÉRIFIÉE
 - **Composants, risque :** toutes les fonctions IA ; résultat impossible à expliquer ou rejouer.
@@ -120,8 +122,9 @@ Tx et Fx renvoient au tableau des défauts.
 - **Manque :** ni modèle ni version d'instructions sur `quote_facts` et `learned_knowledge` ; avertissement contre les instructions contenues dans un document présent dans 2 prompts seulement. À traiter au lot 3.
 
 ## Défauts reproduits
-Tous existaient avant les lots 1 et 1 bis. Aucun n'est corrigé. Les
-reproductions rouges sont hors CI ; chacune devient un test avec son correctif.
+Tous existaient avant les lots 1 et 1 bis. F1 à F9 ne sont pas corrigés
+(lot 2.2 ter) : leurs reproductions rouges restent hors CI. T1 à T9 sont corrigés
+**localement** au lot 2.2 bis ; le code publié et déployé les contient encore.
 
 **Portée de la preuve.** La base est simulée. Pour F1, F4 et F8, ce qui est
 reproduit est l'appel à `supersede_fact` émis par le vrai handler. Son effet dans
@@ -130,14 +133,6 @@ lecture du SQL le rend plausible, sans le prouver.
 
 | Id | Gravité | Constat reproduit | Emplacement | Correctif minimal |
 |---|---|---|---|---|
-| T1 | Critique | Service `AGENCY` retiré, 400 facturés avec TVA | `run-pricing:3668`, même code en multi-lot `:2309` | Exclure les services retirés avant le réajout |
-| T2 | Critique | Export mono-lot, 25 000 kg facturés comme 1 t : 1 000 au lieu de 25 000 | `run-pricing:3472` | Transmettre des kilos, comme en multi-lot |
-| T3 | Critique | 1 000 XOF + 200 USD = 1 200 XOF | `run-pricing`, `commercial-totals` | Devise différente → hors total, à confirmer |
-| T6 | Critique | Un code HS sur deux introuvable : droits partiels, source « calculée » | `quotation-engine:2692` | Le traiter comme une fiscalité inconnue |
-| T7 | Critique | Livraison ferme de 200 affichée, absente du total (19 700 au lieu de 19 900) | `run-pricing:3736` | Décider la règle, puis compter chaque ligne ferme une fois |
-| T5 | Élevée | Service tarifaire en panne : calcul « réussi » à 0, sans alerte | `run-pricing:3771` | Échouer ou réserver chaque service |
-| T8 | Élevée | Redevance portuaire expirée en 2020 servie « OFFICIAL » | `quotation-engine:850` | Filtrer sur les dates de validité |
-| T9 | Élevée | Provision de magasinage estimée ajoutée au total à payer | `run-pricing:4307` | La sortir du total ferme |
 | F6 | Élevée | `notacme` reçoit le code et les tarifs du client `acme` | `build-case-puzzle:7186` | Égalité ou sous-domaine précédé d'un point |
 | F7 | Élevée | L'assistant transmet au modèle les derniers documents, même d'un autre client que celui cité | `chat:167`, `:191` | Limiter au dossier choisi |
 | F8 | Élevée | Fait partenaire validé par un opérateur : une extraction demande ensuite son remplacement | `validate-partner-fact:148` | Le marquer validé à l'écriture |
@@ -147,18 +142,30 @@ lecture du SQL le rend plausible, sans le prouver.
 | F9 | Moyenne | E-mail coupé à 4 000 caractères sans signalement | `_shared/email-quote-context` | Signaler la coupure |
 | F3 | Faible | Poids négatif accepté | `set-case-fact` | Contrôler type et signe |
 | F4 | Faible | Même fait rejoué : deux demandes d'écriture et deux événements simulés | `set-case-fact:347` | Ignorer une valeur identique |
-| T4 | Faible | Tarif export inconnu stocké à 0, mais affiché « à confirmer » | `run-pricing:3507` | Conserver `null` |
 
-T2 et T3 supposent respectivement un tarif export au poids et un tarif en
-devise étrangère : leur présence dans le barème réel est à vérifier.
+### T1 à T9 : corrigés localement, contre-revue et publication en attente
+Preuves : `_tests/pricing_amount_safety.test.ts`, puis `_tests/pricing_amount_safety_closure.test.ts`
+pour les blocages des deux contre-revues (T2, T3, T5, T6). Rouges avant, vertes après.
+
+| Id | Règle désormais appliquée |
+|---|---|
+| T1 | Un service retiré n'est réintroduit par aucune couche ; un ajout explicite ultérieur l'emporte |
+| T2 | Quantité réelle transmise ; quantité indispensable inconnue → aucun montant, jamais 1. Un prix unitaire ne multiplie que la même unité, démontrée ; sinon réserve. Les forfaits ne changent pas |
+| T3 | Seuls XOF, FCFA et CFA sont des francs CFA. Toute autre devise renseignée, même illisible ou vide : montant et devise d'origine conservés, réserve, hors total, aucune conversion. Devise absente (`null`) : franc CFA, contrat historique |
+| T4 | Inconnu = montant absent ; un vrai zéro et une ligne non applicable restent distincts |
+| T5 | Service sans réponse exploitable visible et réservé, résultat partiel ; rien de chiffré → échec. Une ligne sans montant, devise, quantité ou provenance conformes, ou une enveloppe en échec, n'est pas exploitable. Un montant positif exige une quantité supérieure à zéro, jamais remplacée par 1 ; les réserves se reconnaissent par la même règle que les totaux |
+| T6 | Article sans code, sans tarif, à taux inconnu, ou de code ambigu ou différent du code retenu, dès le premier article, tous les chiffres disponibles devant concorder : total douanier sans montant, articles nommés, sous-total connu informatif. Le code décidé par l'opérateur prime sur celui du document pour un article unique, avec mention |
+| T7 | Chaque prestation ferme comptée une fois ; réserves et informations jamais (règle de l'utilisateur du 24/12) |
+| T8 | Seul le tarif en vigueur le plus récent sert ; périmé, futur, sans date ou contradictoire → à confirmer |
+| T9 | Provision estimée visible avec ses hypothèses, hors de tout total |
 
 ## Composants gelés
 Aucun dégel n'est recommandé à ce jour.
 
 | Composant | Couverture réelle | Avant d'envisager un dégel |
 |---|---|---|
-| `quotation-engine` | Zones, Mali, fiscalité HS, historique consultatif : vrai code. Frais maritimes surtout testés par copies | Corriger T6 et T8 ; remplacer les copies par des tests du vrai moteur |
-| `run-pricing` | Parcours aérien complet jusqu'au PDF, totaux, verrous. Export et maritime peu couverts | Corriger T1, T2, T3, T5, T7, T9 ; recettes export, maritime et multi-lot |
+| `quotation-engine` | Zones, Mali, fiscalité HS, historique consultatif : vrai code. Frais maritimes surtout testés par copies | Publier T6 et T8 corrigés ; remplacer les copies par des tests du vrai moteur |
+| `run-pricing` | Parcours aérien complet jusqu'au PDF, totaux, verrous. Export, multi-lot et maritime couverts sur des cas simples | Publier T1 à T5, T7 et T9 corrigés ; recettes connectées export, maritime et multi-lot |
 | `build-case-puzzle` | Préservation des faits, révisions d'e-mails, documents, code client | Corriger F6, F8, F9 ; test d'échec de l'IA |
 | `set-case-fact` | Accès, 29 refus d'entrée, provenance, trace, cloisonnement : 49 tests. Le plus proche d'un dégel | Corriger F1 et F2, trancher F3 et F4 ; exécuter `supersede_fact` sur PostgreSQL |
 

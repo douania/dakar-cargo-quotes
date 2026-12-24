@@ -190,7 +190,7 @@ export function inventoryContainers(
   const parts: string[] = [];
   for (const container of list) {
     const profile = resolveContainerProfile(container?.type);
-    const quantity = num(container?.quantity ?? 1);
+    const quantity = num(container?.quantity);
     if (!profile || quantity === null || quantity <= 0 || !Number.isInteger(quantity)) {
       return { status: "UNSUPPORTED", byFamily, families, detail: String(container?.type ?? "") };
     }
