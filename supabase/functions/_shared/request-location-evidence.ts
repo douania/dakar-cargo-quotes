@@ -3,6 +3,7 @@ import { decodeEmailQuoteView, splitEmailQuoteContext } from './email-quote-cont
 import { sourceSha256 } from './email-fact-revisions.ts';
 import { ambiguousAirportRoles } from './thread-intent-location-reservations.ts';
 import {normalizeContainerInventory,inspectContainerText} from './container-designation.ts';
+import {cityWithCountry,deliveryCityName} from './lot-destination.ts';
 
 /** Both replacement and clearing retain the exact old rows before the existing RPC. */
 export async function replaceRequestLinesWithEvidence(client:SupabaseClient,args:{
@@ -221,10 +222,17 @@ export async function validateLineLocations(client:SupabaseClient, facts:Array<R
   const withinLine=!!excerpt.trim()&&normalize(excerpt).includes(normalize(fieldExcerpt));
   // A lot cannot borrow the role label from another lot in the same source.
   const scopedSources=withinLine?lineSources.map(s=>({...s,contextExcerpt:excerpt})):[];
-  const assessed=await assessLocationClaim(client,{key:fact.key,value:fact.value,sourceExcerpt:fieldExcerpt},scopedSources);
+  let assessed=await assessLocationClaim(client,{key:fact.key,value:fact.value,sourceExcerpt:fieldExcerpt},scopedSources);
+  // Lot 2.2 bis (F10): "Thiès, Sénégal" names one city and its country. The city alone goes through
+  // the same proof; the raw proposal stays in the evidence and nothing else is relaxed.
+  const named=assessed.reason==='delivery_role_not_proven'?cityWithCountry(fact.value):null;
+  if(named){
+   const city=await assessLocationClaim(client,{key:fact.key,value:named.city,sourceExcerpt:fieldExcerpt},scopedSources);
+   if(city.status==='accepted')assessed={...city,rawValue:fact.value};
+  }
   const proof:LocationProof=withinLine?assessed:{...assessed,status:'rejected',reason:'outside_line_evidence'};
   proofs.push(proof);
-  if(proof.status==='accepted')accepted.push({...fact,location_evidence:proof});
+  if(proof.status==='accepted')accepted.push({...fact,...(named?{value:deliveryCityName(fact.value)}:{}),location_evidence:proof});
  }
  return {facts:accepted,proofs};
 }

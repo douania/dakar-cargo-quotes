@@ -1,5 +1,5 @@
 import { loadCustomsBasis, applyCustomsPricingFacts, type CustomsBasisSnapshot } from '../_shared/customs-basis.ts';
-import { pricingLocationPreflight } from '../_shared/request-location-evidence.ts';
+import { locationOwnText, pricingLocationPreflight } from '../_shared/request-location-evidence.ts';
 import {normalizeContainerInventory,inspectContainerText} from '../_shared/container-designation.ts';
 import { knownHsTaxProfile, equivalentHsTaxation, type HsTaxEquivalence } from "../_shared/hs-tax-profile.ts";
 import { requireWorkspaceAccess } from "../_shared/auth.ts";
@@ -24,6 +24,19 @@ import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { provisionalServicePrice } from "../_shared/provisional-service-price.ts";
 // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 24/12/2026, lot 2.2 bis) : montants, devises, pannes et réserves.
 import { confirmedXofAmount, isTariffInForce, isXofCurrency, qualifyReservedLines, reserveForeignCurrencyLine, reserveLine, selectCurrentCarrierCharges } from "../_shared/billable-amount.ts";
+import { priceCarrierCharge } from "../_shared/carrier-charge-pricing.ts";
+import {
+  DESTINATION_DEPENDENT_SERVICES,
+  LOT_DESTINATION_REQUIRED,
+  LOT_DESTINATION_RESERVE,
+  LOT_DESTINATION_UNKNOWN_LABEL,
+  describeLotDestinations,
+  extractedDestinationFacts,
+  resolveLotDestinations,
+  statedDestinations,
+  type LotDestination,
+} from "../_shared/lot-destination.ts";
+import { detectTransitCountry } from "../_shared/transit-destination.ts";
 import { requestPackagePricing, unavailableServiceLine } from "../_shared/package-pricing-response.ts";
 import { addPackageAmount, assertSomethingPriced, sumFirmPackageServiceLines } from "./package-totals.ts";
 import { isToConfirmLine } from "../_shared/quotation-line-status.ts";
@@ -91,6 +104,14 @@ import {
   resolveExplicitlyRemovedServiceKeys,
   SERVICE_PACKAGES,
 } from "../_shared/service-scope.ts";
+import {
+  EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY,
+  EXPORT_SEA_FREIGHT_REQUEST_PURPOSE,
+  exportSeaFreightCovered,
+  exportSeaFreightRequired,
+  exportSeaFreightExcluded,
+  isExcludedFreightFact,
+} from "../_shared/partner-gap-policy.ts";
 // ═══ P1-B2 — consommation des décisions humaines maritimes ═══
 // Toute la doctrine (table close des correspondances, fraîcheur, dédoublonnage,
 // codes de blocage) vit dans le module PUR ci-dessous ; run-pricing ne fait que
@@ -369,9 +390,33 @@ export function buildSelectedPartnerOfferGuard(
   return baseGuard;
 }
 
+/**
+ * Lot 2.2 bis (F12) : demandes de fret d'un export dont SEA_FREIGHT est explicitement retiré.
+ * Lecture seule ; elles restent au dossier mais n'empêchent plus le chiffrage des autres services.
+ */
+async function readExcludedFreightRequestIds(serviceClient: SupabaseClientLike, caseId: string): Promise<ReadonlySet<string>> {
+  const { data, error } = await serviceClient.from("external_quote_requests").select("id")
+    .eq("case_id", caseId).eq("purpose", EXPORT_SEA_FREIGHT_REQUEST_PURPOSE);
+  if (error) throw new Error(`Failed to read excluded freight requests: ${error.message || "unknown error"}`);
+  return new Set((data || []).map((row: { id: unknown }) => String(row.id)));
+}
+
+/** V2/V3 (B2) : une offre de fret maritime validée couvre-t-elle le dossier ? Lecture seule, même définition que l'analyse. */
+async function hasExportFreightOffer(serviceClient: SupabaseClientLike, caseId: string): Promise<boolean> {
+  const [requests, facts, lots] = await Promise.all([
+    serviceClient.from("external_quote_requests").select("id, purpose, purpose_detail, related_lot_index").eq("case_id", caseId).eq("purpose", EXPORT_SEA_FREIGHT_REQUEST_PURPOSE),
+    serviceClient.from("external_quote_response_facts").select("request_id, fact_key, validation_status, source_excerpt, proposed_value_number, proposed_value_text").eq("case_id", caseId),
+    serviceClient.from("quote_request_lines").select("line_index").eq("case_id", caseId),
+  ]);
+  const error = requests.error || facts.error || lots.error;
+  if (error) throw new Error(`Failed to verify the export freight offer: ${error.message || "unknown error"}`);
+  return exportSeaFreightCovered(requests.data || [], facts.data || [], (lots.data || []).map((lot: { line_index: unknown }) => lot.line_index));
+}
+
 export async function getOpenCommunicationLoopsGuard(
   serviceClient: SupabaseClientLike,
   caseId: string,
+  excludedFreight: ReadonlySet<string> | null = null,
 ): Promise<OpenCommunicationLoopsGuard> {
   const [
     partnerRequestsResult,
@@ -386,7 +431,7 @@ export async function getOpenCommunicationLoopsGuard(
       .in("status", OPEN_PARTNER_REQUEST_STATUSES),
     serviceClient
       .from("external_quote_response_facts")
-      .select("id")
+      .select(excludedFreight ? "id, request_id, fact_key" : "id")
       .eq("case_id", caseId)
       .eq("validation_status", PENDING_PARTNER_FACT_STATUS),
     serviceClient
@@ -410,17 +455,22 @@ export async function getOpenCommunicationLoopsGuard(
     throw new Error(`Failed to check open communication loops: ${guardError.message || "unknown error"}`);
   }
 
+  type PartnerFactRow = { id?: string | null; request_id?: string | null; fact_key?: string | null };
+  const partnerRequests = (partnerRequestsResult.data || []) as Array<{ id?: string | null }>;
+  const partnerFacts = (partnerFactsResult.data || []) as unknown as PartnerFactRow[];
+  const openGaps = (openGapsResult.data || []) as Array<{ gap_key?: string | null }>;
   return buildOpenCommunicationLoopsGuard({
-    partnerRequests: partnerRequestsResult.data || [],
-    partnerFacts: partnerFactsResult.data || [],
+    partnerRequests: excludedFreight ? partnerRequests.filter((r) => !excludedFreight.has(String(r.id))) : partnerRequests,
+    partnerFacts: excludedFreight ? partnerFacts.filter((f) => !isExcludedFreightFact(f, excludedFreight)) : partnerFacts,
     clientGapRequests: clientGapRequestsResult.data || [],
-    openGaps: openGapsResult.data || [],
+    openGaps: excludedFreight ? openGaps.filter((g) => g.gap_key !== EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY) : openGaps,
   });
 }
 
 export async function getSelectedPartnerOfferGuard(
   serviceClient: SupabaseClientLike,
   caseId: string,
+  excludedFreight: ReadonlySet<string> | null = null,
 ): Promise<SelectedPartnerOfferGuard> {
   const [
     partnerRequestsResult,
@@ -453,10 +503,14 @@ export async function getSelectedPartnerOfferGuard(
     throw new Error(`Failed to check selected partner offer coherence: ${guardError.message || "unknown error"}`);
   }
 
+  // F12 : une offre qui ne porte que sur le fret retiré n'a plus à être choisie.
+  const partnerFacts = partnerFactsResult.data || [];
+  const mootFacts = excludedFreight ? partnerFacts.filter((f) => isExcludedFreightFact(f, excludedFreight)) : [];
+  const mootFactIds = new Set(mootFacts.map((f) => cleanString(f.injected_fact_id)).filter(Boolean));
   return buildSelectedPartnerOfferGuard({
     partnerRequests: partnerRequestsResult.data || [],
-    partnerFacts: partnerFactsResult.data || [],
-    currentQuoteFacts: currentQuoteFactsResult.data || [],
+    partnerFacts: partnerFacts.filter((f) => !mootFacts.includes(f)),
+    currentQuoteFacts: (currentQuoteFactsResult.data || []).filter((f) => !mootFactIds.has(cleanString(f.id))),
   });
 }
 
@@ -1566,7 +1620,7 @@ Deno.serve(async (req) => {
     if (customsBasis?.decision.commitment === 'estimated' && !allow_provisional) throw new Error('Les bases estimatives nécessitent le mode provisoire');
 
     // 4. Phase 15.6: Scope query — determine scopeWantsDuties BEFORE hard guard
-    const { data: scopeFacts } = await serviceClient
+    const { data: scopeFacts, error: scopeFactsError } = await serviceClient
       .from("quote_facts")
       .select("fact_key, value_text, value_number, value_json")
       .eq("case_id", case_id)
@@ -1584,6 +1638,8 @@ Deno.serve(async (req) => {
         // périmètres DTHC — y compris ceux correctement renseignés.
         TERMINAL_OPERATION_MODE_FACT_KEY,
       ]);
+    // V2 (B2) : un périmètre illisible ne vaut pas « hors export ».
+    if (scopeFactsError) throw new Error(`Pricing scope verification failed: ${scopeFactsError.message}`);
 
     const servicePackageRaw = (scopeFacts || []).find((f: any) => f.fact_key === "service.package")?.value_text ?? "";
     const pkg = String(servicePackageRaw ?? "").trim().toUpperCase();
@@ -1655,6 +1711,10 @@ Deno.serve(async (req) => {
       }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
+    // Lot 2.2 bis (F12) : fret export explicitement retiré → son offre partenaire n'est plus exigée. Le retrait
+    // est relu ici car la saisie des ajustements ne relance pas build-case-puzzle.
+    const exportFreightExcluded = exportSeaFreightExcluded(scopeFacts as Array<{ fact_key: string }> | null);
+
     // 4a. Hard guard — ALL blocking gaps must be resolved
     // Lot 4.1 exception: if allow_provisional=true and the ONLY open blocking gap is cargo.value,
     // bypass this guard. The downstream PROVISIONAL-DDP-GUARD remains the final gatekeeper.
@@ -1665,7 +1725,7 @@ Deno.serve(async (req) => {
       .eq("is_blocking", true)
       .eq("status", "open");
 
-    const effectiveBlockingGapsRows = (blockingGapsRows || []).filter((g: {gap_key:string}) => !customsBasis || !['cargo.hs_code','cargo.value','cargo.value_currency','customs.regime_code'].includes(g.gap_key));
+    const effectiveBlockingGapsRows = (blockingGapsRows || []).filter((g: {gap_key:string}) => !exportFreightExcluded || g.gap_key !== EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY).filter((g: {gap_key:string}) => !customsBasis || !['cargo.hs_code','cargo.value','cargo.value_currency','customs.regime_code'].includes(g.gap_key));
     const blockingGapsCount = effectiveBlockingGapsRows.length;
     if (blockingGapsReadError) throw new Error('Blocking gap verification failed');
     if (partialDestination) for (const gap of effectiveBlockingGapsRows) {
@@ -1696,7 +1756,8 @@ Deno.serve(async (req) => {
       {status:400,headers:{...corsHeaders,'Content-Type':'application/json'}});
 
     // 4a-bis. P3b.1: Multi-lot orchestrator - per-lot pricing when structured lines exist
-    const openCommunicationLoopsGuard = await getOpenCommunicationLoopsGuard(serviceClient, case_id);
+    const excludedFreight = exportFreightExcluded ? await readExcludedFreightRequestIds(serviceClient, case_id) : null;
+    const openCommunicationLoopsGuard = await getOpenCommunicationLoopsGuard(serviceClient, case_id, excludedFreight);
     if (openCommunicationLoopsGuard.blocked) {
       return new Response(
         JSON.stringify({
@@ -1710,7 +1771,7 @@ Deno.serve(async (req) => {
       );
     }
 
-    const selectedPartnerOfferGuard = await getSelectedPartnerOfferGuard(serviceClient, case_id);
+    const selectedPartnerOfferGuard = await getSelectedPartnerOfferGuard(serviceClient, case_id, excludedFreight);
     if (selectedPartnerOfferGuard.blocked) {
       return new Response(
         JSON.stringify({
@@ -1721,6 +1782,21 @@ Deno.serve(async (req) => {
           mismatched_fact_keys: selectedPartnerOfferGuard.mismatched_fact_keys,
           reason: selectedPartnerOfferGuard.reason,
           hint: "Select the partner offer matching the validated pricing facts or revalidate the selected offer before pricing",
+        }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    // Lot 2.2 bis V2 (B2/F12) : fret export au périmètre applicable → offre partenaire validée exigée ici, même sans
+    // blocage ni demande enregistrés (fret réintroduit sans nouvelle analyse). Aucune écriture : seule l'analyse crée
+    // la demande, donc aucun doublon ; le prix catalogue du fret ne peut pas remplacer l'offre manquante.
+    if (exportSeaFreightRequired(scopeFacts as Array<{ fact_key: string }> | null) && !await hasExportFreightOffer(serviceClient, case_id)) {
+      return new Response(
+        JSON.stringify({
+          error: "Export freight partner offer required",
+          pricing_blockers: [EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY],
+          details: "Le fret maritime export est dans le périmètre, mais aucune offre partenaire maritime validée ne le couvre pour tous les lots. Relancez l'analyse du dossier pour préparer la demande partenaire, ou retirez le fret du périmètre.",
+          hint: "Re-run the case analysis or validate a partner freight offer before pricing",
         }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
@@ -1782,7 +1858,7 @@ Deno.serve(async (req) => {
       // Load all request lines
       const { data: requestLines, error: rlError } = await serviceClient
         .from("quote_request_lines")
-        .select("id, line_index, line_label, request_type_hint, extracted_facts_json")
+        .select("id, line_index, line_label, request_type_hint, extracted_facts_json, segment_text, source_excerpt, meta_json")
         .eq("case_id", case_id)
         .order("line_index", { ascending: true });
 
@@ -1869,8 +1945,22 @@ Deno.serve(async (req) => {
         mergedFacts: any[]; inputs: PricingInputs; servicePackage: string | undefined;
         transportMode: string; scopeWantsDuties: boolean; blockers: string[];
         line_id: string; lotUnitRef: string | null; padGroupsRequired: boolean; padLine: ConfirmedPadLine | null;
-        lotDthcFamily: string | null;
+        lotDthcFamily: string | null; destination: LotDestination;
       }> = [];
+
+      // Lot 2.2 bis (F10) : destination démontrée pour chaque lot ; celle d'un autre lot n'est jamais reprise.
+      // V2 (B1) : une destination extraite n'est commune que si le message complet du client le dit ; il est relu ici.
+      const clientMails = ((goodsSourceResults?.[1].data ?? []) as Array<{ id: string; from_address: string | null; body_text: string | null }>)
+        .filter((mail) => mail.from_address && !/@sodatra\.(?:sn|com)$/i.test(mail.from_address.trim()));
+      const destinationSources = clientMails.map((mail) => ({ id: mail.id, text: locationOwnText(mail.body_text ?? "") }));
+      const destinationAttachments = [...new Set(extractedDestinationFacts(globalFacts || []).map((f) => f.source_attachment_id).filter((id): id is string => typeof id === "string" && id !== ""))];
+      if (destinationAttachments.length) {
+        const { data: attachmentRows, error: attachmentError } = await serviceClient.from("email_attachments").select("id, email_id, extracted_text").in("id", destinationAttachments);
+        if (attachmentError) throw new Error(`Lot destination source unavailable: ${attachmentError.message}`);
+        destinationSources.push(...((attachmentRows ?? []) as Array<{ id: string; email_id: string; extracted_text: string | null }>)
+          .filter((file) => clientMails.some((mail) => mail.id === file.email_id)).map((file) => ({ id: file.id, text: file.extracted_text ?? "" })));
+      }
+      const lotDestinations = resolveLotDestinations(requestLines, globalFacts || [], destinationSources);
 
       // MULTI-LOT-TERMINAL-1 (GO CTO 2026-09-25): per-lot decisions and PAD group state are read
       // only when a lot needs them, then pinned: the completion rechecks exactly this snapshot.
@@ -1878,7 +1968,7 @@ Deno.serve(async (req) => {
       const readLotRegistry = async () => lotRegistry ??= await loadLotConfirmationState(serviceClient, case_id);
       let mlPadGroupState: Awaited<ReturnType<typeof loadPadGroupState>> | null = null;
 
-      for (const rl of requestLines) {
+      for (const [linePosition, rl] of requestLines.entries()) {
         const lotIndex = rl.line_index;
         const lotLabel = rl.line_label || `Lot ${lotIndex}`;
         const requestTypeHint = String(rl.request_type_hint || "").trim();
@@ -1922,7 +2012,15 @@ Deno.serve(async (req) => {
         const lotPkg = String(lotInputs.servicePackage ?? "").toUpperCase();
         const lotScopeWantsDuties = lotPkg.endsWith("_DDP") || lotPkg === "DDP" || lotIncoterm === "DDP";
 
+        // `unstated` : aucune ville nulle part, le port ou l'aéroport du lot fait foi comme auparavant.
+        const lotDestination = lotDestinations[linePosition];
+        if (lotDestination.status !== "unstated") lotInputs.finalDestination = lotDestination.destination ?? undefined;
+
         const lotBlockers: string[] = [];
+        if (lotDestination.status === "unknown" && (lotPkg.startsWith("TRANSIT") || !lotPkg.startsWith("EXPORT_") && statedDestinations(requestLines, globalFacts || []).some(place => detectTransitCountry(place)))) {
+          // Import ou transit : tout le barème portuaire dépend du pays de livraison, rien n'est chiffrable.
+          lotBlockers.push(LOT_DESTINATION_REQUIRED);
+        }
         if ("blocker" in lotContainers) lotBlockers.push(lotContainers.blocker);
         if (lotWeight.issue) console.warn(`[LOT-WEIGHT][multi-lot ${lotIndex}] poids propre ${lotWeight.issue} — prestations dépendantes du poids non résolues, aucun poids du dossier repris.`);
         lotBlockers.push(...imoLotScope.blockers, ...(lotInputs.imoResolution?.blockers ?? []));
@@ -2057,6 +2155,7 @@ Deno.serve(async (req) => {
           padGroupsRequired: lotPadGroupsRequired,
           padLine: lotRequirement?.padLine ?? null,
           lotDthcFamily: lotOwnDthcFamily,
+          destination: lotDestination,
         });
       }
 
@@ -2165,6 +2264,7 @@ Deno.serve(async (req) => {
         lots: lotChecks.map(lc => ({
           lot_index: lc.lot_index, request_type_hint: lc.request_type_hint,
           service_package: lc.servicePackage, transport_mode: lc.transportMode,
+          destination: lc.destination,
           imo_resolution: lc.inputs.imoResolution,
         })),
       };
@@ -2233,7 +2333,7 @@ Deno.serve(async (req) => {
             };
           } else {
           lotEngineParams = {
-            finalDestination: lc.inputs.finalDestination,
+            finalDestination: lc.inputs.finalDestination ?? (lc.destination.status === 'unknown' ? LOT_DESTINATION_UNKNOWN_LABEL : undefined),
             originPort: lc.inputs.originPort,
             originAirport: lc.inputs.originAirport,
             incoterm: lc.inputs.incoterm,
@@ -2417,10 +2517,12 @@ Deno.serve(async (req) => {
                   // MULTI-LOT-TERMINAL-1 (GO CTO 2026-09-26): a service without an amount keeps that
                   // state and its reserve (TO_CONFIRM, amount null) — never a silent 0. A priced 0 stays 0.
                   const unresolved = pl.rate === null || pl.rate === undefined;
-                  const packageLine = reserveForeignCurrencyLine(canonicalizeLine({
+                  // Lot 2.2 bis (F10) : une livraison sans destination démontrée n'a pas de prix, même au catalogue.
+                  const undelivered = lc.destination.status === 'unknown' && DESTINATION_DEPENDENT_SERVICES.has(serviceKey);
+                  const pricedLine = reserveForeignCurrencyLine(canonicalizeLine({
                     category: serviceKey,
                     label: label,
-                    amount: unresolved ? null : pl.rate,
+                    amount: unresolved || undelivered ? null : pl.rate,
                     currency: pl.currency,
                     type: 'service_package',
                     bloc: isInternalFeeServiceKey(serviceKey, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined,
@@ -2435,6 +2537,7 @@ Deno.serve(async (req) => {
                     lot_index: lc.lot_index,
                     lot_label: lc.lot_label,
                   }, { origin_layer: 'package_enrichment' }));
+                  const packageLine = undelivered ? reserveLine(pricedLine, LOT_DESTINATION_RESERVE, lc.destination.note!) : pricedLine;
                   taggedLines.push(
                     isLocalTransportRateSource(pl.source)
                       ? withLocalTransportDebours(packageLine)
@@ -2626,12 +2729,20 @@ Deno.serve(async (req) => {
         firmTotalPolicy: mlToConfirmCount > 0 ? "excludes_reserved_items" : "all_included",
       } : null, allTaggedLines);
 
+      // Lot 2.2 bis (F10) : trajet propre à chaque lot, repris tel quel par la version et le PDF.
+      const lotRoutes = lotChecks.map(lc => ({ lot_index: lc.lot_index, routing: {
+        origin: lc.inputs.originPort || lc.inputs.originAirport || null, destination: lc.inputs.finalDestination ?? null,
+        status: lc.destination.status, note: lc.destination.note,
+      } }));
+
       // Dual storage: structured detail in outputs_json + root-level columns
       const mlOutputsJson = {
         multi_lot: true,
-        lots: lotResults.map(lr => ({
+        routing: { destination: describeLotDestinations(lotRoutes.map(r => ({ lot_index: r.lot_index, destination: r.routing.destination }))) },
+        lots: lotResults.map((lr, i) => ({
           lot_index: lr.lot_index,
           label: lr.lot_label,
+          routing: lotRoutes[i].routing,
           lines: lr.lines,
           totals: lr.totals,
           duty_breakdown: lr.engine_response.duty_breakdown || [],
@@ -4548,27 +4659,10 @@ ${JSON.stringify(refPayload)}`;
               enrichLines.map((l: any) => String(l?.category || '')).filter(Boolean)
             );
 
-            // Container quantities for PER_TEU / PER_CNT / PER_CONTAINER
-            const enrichContainers = inputs.containers || [];
-            const getTeuCount = (): number =>
-              enrichContainers.reduce((s: number, c: { type: string; quantity: number }) =>
-                s + (String(c.type || '').includes('40') ? 2 : 1) * c.quantity, 0);
-            const getCntCount = (): number =>
-              enrichContainers.reduce((s: number, c: { type: string; quantity: number }) => s + c.quantity, 0);
-
             // Lot 2.2 bis (T8) : seule la version en vigueur d'un frais est retenue, une seule fois.
             for (const { charge: t, reason: periodIssue } of selectCurrentCarrierCharges(carrierTemplates || [], new Date().toISOString().slice(0, 10))) {
               const chargeCode = String(t.charge_code || '').trim().toUpperCase();
               const car = normalizeCarrierCode(t.carrier);
-              const method = String(t.calculation_method || '').trim().toUpperCase();
-              const evl = String(t.evidence_level || '').trim().toLowerCase();
-              const isOfficialEvl = VALID_CARRIER_COMMISSION_EVIDENCE_LEVELS.has(evl);
-              const isVar = t.is_variable === true;
-              const amtRaw = t.default_amount;
-              const amt = Number(amtRaw ?? NaN);
-              const amtMissing = amtRaw === null || amtRaw === undefined || !Number.isFinite(amt) || amt <= 0;
-              const cur = String(t.currency ?? 'XOF').trim().toUpperCase();
-              const isXof = isXofCurrency(cur);
               const categoryKey = `${car}_${chargeCode}`;
 
               // SKIP 1 — CMA_CGM/COMM: handled by Phase 3 PAD commission
@@ -4596,96 +4690,38 @@ ${JSON.stringify(refPayload)}`;
                 continue;
               }
 
-              // Determine line type and amount
-              // Lot 2.2 bis (T4) : un frais non établi n'a pas de montant ; il n'est pas à zéro.
-              let lineAmt: number | null = null;
-              let srcType: string;
-              let toConfirmReason: string | null = null;
-
-              if (imoGoodsCarrierNeedsConfirmation(inputs.imoGoodsPlan, t)) {
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = 'Chargement mixte : portée de la surcharge DG/IMO à confirmer, aucun calcul sur tous les conteneurs';
-              } else if (isVar) {
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = 'is_variable=true';
-              } else if (amtMissing) {
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = 'default_amount null ou invalide';
-              } else if (!isOfficialEvl) {
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = `evidence_level="${evl}" (hors official/validated_internal)`;
-              } else if (periodIssue) {
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = `${periodIssue} (date d'effet : ${t.effective_date ?? 'absente'})`;
-              } else if (!isXof) {
-                // Foreign currency — no conversion in run-pricing
-                srcType = 'TO_CONFIRM';
-                toConfirmReason = `currency="${cur}" — montant d'origine ${amt} ${cur}, conversion non disponible dans run-pricing`;
-              } else {
-                // Firm candidate: official/validated_internal + XOF/FCFA + amount > 0 + !is_variable
-                switch (method) {
-                  case 'PER_BL':
-                    lineAmt = Math.round(amt);  // 1 BL mono-lot convention
-                    srcType = 'OFFICIAL';
-                    break;
-                  case 'PER_TEU': {
-                    const teu = getTeuCount();
-                    if (teu > 0) {
-                      lineAmt = Math.round(amt * teu);
-                      srcType = 'OFFICIAL';
-                    } else {
-                      srcType = 'TO_CONFIRM';
-                      toConfirmReason = 'PER_TEU — aucun conteneur (TEU=0)';
-                    }
-                    break;
-                  }
-                  case 'PER_CNT':
-                  case 'PER_CONTAINER': {
-                    const cnt = getCntCount();
-                    if (cnt > 0) {
-                      lineAmt = Math.round(amt * cnt);
-                      srcType = 'OFFICIAL';
-                    } else {
-                      srcType = 'TO_CONFIRM';
-                      toConfirmReason = 'PER_CNT/PER_CONTAINER — aucun conteneur (CNT=0)';
-                    }
-                    break;
-                  }
-                  case 'PERCENTAGE':
-                    srcType = 'TO_CONFIRM';
-                    toConfirmReason = `PERCENTAGE — V1 conservateur : aucun calcul ferme (base_reference="${t.base_reference || 'non défini'}")`;
-                    break;
-                  case 'PER_TONNE':
-                    srcType = 'TO_CONFIRM';
-                    toConfirmReason = 'PER_TONNE — montant variable ou non contractualisé';
-                    break;
-                  default:
-                    srcType = 'TO_CONFIRM';
-                    toConfirmReason = `méthode de calcul non gérée: ${method}`;
-                }
-              }
-
+              // Lot 2.2 bis (T4, F13) : quantité selon la méthode du tarif, jamais selon la devise ; un frais non
+              // établi n'a pas de montant et une devise étrangère garde son total d'origine, hors total ferme.
+              const price = priceCarrierCharge(t, inputs.containers, {
+                firmEvidence: VALID_CARRIER_COMMISSION_EVIDENCE_LEVELS,
+                scopeHold: imoGoodsCarrierNeedsConfirmation(inputs.imoGoodsPlan, t)
+                  ? 'chargement mixte, portée de la surcharge marchandises dangereuses à confirmer' : null,
+                periodHold: periodIssue ? `${periodIssue} (date d'effet : ${t.effective_date ?? 'absente'})` : null,
+              });
+              const toConfirm = price.status === 'TO_CONFIRM';
               const lineLabel = String(t.charge_name || chargeCode);
-              const lineDesc = srcType === 'TO_CONFIRM'
-                ? `${lineLabel} — À confirmer : ${toConfirmReason}`
-                : `${lineLabel} (${car})`;
 
               enrichLines.push(canonicalizeLine({
                 category: categoryKey,
                 label: lineLabel,
-                description: lineDesc,
-                amount: lineAmt,
-                currency: isXof ? 'XOF' : cur,
+                description: toConfirm ? `${lineLabel} — À confirmer : ${price.reason}` : `${lineLabel} (${car})`,
+                amount: price.amount,
+                currency: price.currency,
+                unit: price.unit,
+                quantity: price.quantity,
+                unitPrice: price.unitPrice,
                 source: {
-                  type: srcType,
+                  type: toConfirm ? 'TO_CONFIRM' : 'OFFICIAL',
                   reference: getSourceReferenceFromTemplate(t),
-                  confidence: srcType === 'TO_CONFIRM' ? 0 : 0.9,
+                  confidence: toConfirm ? 0 : 0.9,
                   table: 'carrier_billing_templates',
+                  ...(toConfirm ? { note: price.reason, technical_reason: price.technicalReason } : {}),
+                  ...(price.reserveCode ? { reserve_code: price.reserveCode } : {}),
                 },
-                isEditable: srcType === 'TO_CONFIRM',
+                isEditable: toConfirm,
               }, { origin_layer: 'enrichment_carrier_charges' }));
 
-              console.log(`[CARRIER-ENRICH] ${car}/${chargeCode} → ${srcType}${lineAmt !== null ? ` ${lineAmt} ${isXof ? 'XOF' : cur}` : (toConfirmReason ? ` (${toConfirmReason})` : '')}`);
+              console.log(`[CARRIER-ENRICH] ${car}/${chargeCode} → ${toConfirm ? `TO_CONFIRM (${price.technicalReason})` : `OFFICIAL ${price.amount} XOF`}`);
             }
 
             engineResponse.lines = enrichLines;

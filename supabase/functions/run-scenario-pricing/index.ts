@@ -28,6 +28,7 @@ import { resolvePadScopeBlocker } from "../_shared/pad-scope-blocker.ts";
 import { priceScenarioPad } from "./pad-pricing.ts";
 import { priceScenarioFees } from "./fee-pricing.ts";
 import { scenarioEmptyReturnLines } from "./ownership-pricing.ts";
+import { resolveScenarioDthcFamily, scenarioDthcFamilyNote } from "../_shared/scenario-dthc-family.ts";
 import type { FeeLineRow, FeeRuleRow } from "../_shared/fee-rules.ts";
 import {
   buildEngineRequest,
@@ -363,6 +364,9 @@ async function handleRequest(req: Request): Promise<Response> {
     ).trim() || undefined;
     const blockers = [...overlay.blockers, ...cargo.blockers];
     if (cargoPlan) overlay.assumptionKeys.add("scenario.cargo_units");
+    // Lot 2.2 bis (F11) : famille DPW décidée au dossier, ou explicitement remplacée par ce scénario.
+    const dthcFamily = resolveScenarioDthcFamily(factsSnapshot, assumptionsSnapshot);
+    if (cargoPlan && dthcFamily.invalid) blockers.push("SCENARIO_DTHC_FAMILY_INVALID");
 
     if (["superseded", "promoted_to_final"].includes(scenarioResult.data.status)) {
       blockers.push("SCENARIO_NOT_LIVE");
@@ -472,6 +476,10 @@ async function handleRequest(req: Request): Promise<Response> {
       } : servicesOnly && r.code === "SCENARIO_DG_UNKNOWN" ? {
         ...r, message: `Lot ${r.unit_ref} : danger inconnu ; une base de manutention peut être estimée si son tarif est vérifié, supplément IMO éventuel non compris.`,
       } : r),
+      ...(cargoPlan && dthcFamily.decision?.replaces ? [{
+        code: "SCENARIO_DTHC_FAMILY_CHANGED", source: "scenario_dthc_family",
+        message: `Manutention : ${scenarioDthcFamilyNote(dthcFamily.decision)} La décision du dossier et son calcul restent inchangés.`,
+      }] : []),
       ...reserveLinks,
       ...openPointReservations,
     ];
@@ -493,6 +501,7 @@ async function handleRequest(req: Request): Promise<Response> {
       engineRequest = {
         ...buildEngineRequest(inputs, transportMode),
         ...(cargoContext ? { scenarioCargoContext: cargoContext } : {}),
+        ...(cargoContext && dthcFamily.decision ? { scenarioDthcFamily: dthcFamily.decision } : {}),
         ...(servicesOnly ? { scenarioPricingMode: "DAP_SERVICES_ONLY" } : {}),
         ...(servicesOnly ? { scenarioStay: {
           basis: inputs.containerStayEstimate ?? null, movement_direction: movementDirection,
@@ -532,6 +541,10 @@ async function handleRequest(req: Request): Promise<Response> {
             asObject(engineResponse.metadata).caf !== null)) {
             // Refuser un moteur ancien qui ignorerait le mode et utiliserait 1 FCFA.
             blockers.push("QUOTATION_ENGINE_MODE_NOT_ACKNOWLEDGED");
+            status = "failed";
+          } else if (engineRequest.scenarioDthcFamily && asObject(engineResponse.metadata).scenario_dthc_family !== dthcFamily.decision!.family) {
+            // Un moteur antérieur ignorerait la décision de l'opérateur et retiendrait STANDARD.
+            blockers.push("QUOTATION_ENGINE_DTHC_FAMILY_NOT_ACKNOWLEDGED");
             status = "failed";
           } else {
             const scopeFiltered = applyScenarioExplicitServiceRemovals(
@@ -579,6 +592,8 @@ async function handleRequest(req: Request): Promise<Response> {
               reservations.push(...returns.map(line => ({ code: "SCENARIO_EMPTY_RETURN_SCOPE", source: "scenario_ownership_policy",
                 unit_ref: asObject(line.source).unit_ref, message: `${line.description}. ${line.notes}` })));
             }
+            reservations.push(...tariffLines.filter(line => String(asObject(line.source).reference).startsWith("SCENARIO_DTHC_FAMILY_CONFLICT"))
+              .map(line => ({ code: "SCENARIO_DTHC_FAMILY_CONFLICT", source: "scenario_dthc_family", message: line.notes })));
             reservations.push(...tariffLines.filter(line => servicesOnly && String(line.id).startsWith("thc_") &&
               asObject(line.source).type === "CALCULATED").map(line => ({ code: "SCENARIO_THC_BASE_ESTIMATE",
                 source: "scenario_thc_policy", message: line.notes })));
@@ -634,6 +649,7 @@ async function handleRequest(req: Request): Promise<Response> {
         effective_service_keys: effectiveServiceKeys,
         transport_mode: transportMode || null,
         movement_direction: movementDirection || null,
+        ...(cargoPlan && dthcFamily.decision ? { dthc_family: dthcFamily.decision } : {}),
       },
       facts_snapshot: factsSnapshot,
       assumptions_snapshot: assumptionsSnapshot,

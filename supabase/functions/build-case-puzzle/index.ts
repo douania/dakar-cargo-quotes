@@ -27,7 +27,8 @@ import {
 } from "../_shared/imo-goods-recognition.ts";
 import {
   EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY,
-  EXPORT_SEA_FREIGHT_PARTNER_FACT_KEYS,
+  exportSeaFreightCovered,
+  exportSeaFreightExcluded,
 } from "../_shared/partner-gap-policy.ts";
 // PAD-SCOPE-GAP: même décision pure et même résolution de périmètre que run-pricing.
 import {
@@ -3853,6 +3854,7 @@ export async function ensureExportSeaFreightPartnerOrchestration(args: {
 
   const factKeys = [
     "service.package",
+    "service.overrides",
     "routing.origin_port",
     "routing.destination_port",
     "routing.final_destination",
@@ -3884,9 +3886,45 @@ export async function ensureExportSeaFreightPartnerOrchestration(args: {
   const servicePackage = readFactText(facts, "service.package").toUpperCase();
   if (servicePackage !== "EXPORT_SENEGAL") return result;
 
+  // Lot 2.2 bis (F12): SEA_FREIGHT explicitly removed by the operator → no partner offer is required.
+  // The moot gap is closed with a trace; requests and replies already recorded are never touched.
+  if (exportSeaFreightExcluded(facts as Array<{ fact_key: string }>)) {
+    const { data: mootGaps, error: mootError } = await args.serviceClient
+      .from("quote_gaps")
+      .select("id")
+      .eq("case_id", args.case_id)
+      .eq("gap_key", EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY)
+      .eq("status", "open");
+    if (mootError) {
+      console.warn("[EXPORT-SEA-FREIGHT] Failed to read moot freight gap:", mootError.message);
+      return result;
+    }
+    for (const gap of (mootGaps ?? []) as Array<{ id: string }>) {
+      const { error: closeError } = await args.serviceClient
+        .from("quote_gaps")
+        .update({ status: "resolved", resolved_at: new Date().toISOString() })
+        .eq("id", gap.id);
+      if (closeError) {
+        console.warn("[EXPORT-SEA-FREIGHT] Failed to close moot freight gap:", closeError.message);
+        continue;
+      }
+      result.gapResolved = true;
+      await args.serviceClient.from("case_timeline_events").insert({
+        case_id: args.case_id,
+        event_type: "gap_resolved",
+        actor_type: "system",
+        event_data: {
+          gap_key: EXPORT_SEA_FREIGHT_PARTNER_GAP_KEY,
+          reason: "SEA_FREIGHT retiré du périmètre par l'opérateur ; demandes et réponses partenaires conservées",
+        },
+      });
+    }
+    return result;
+  }
+
   const { data: freightRequests, error: reqErr } = await args.serviceClient
     .from("external_quote_requests")
-    .select("id, status, purpose")
+    .select("id, status, purpose, purpose_detail, related_lot_index")
     .eq("case_id", args.case_id)
     .eq("purpose", "freight_rate");
 
@@ -3897,11 +3935,10 @@ export async function ensureExportSeaFreightPartnerOrchestration(args: {
 
   const requestRows = freightRequests || [];
   const openFreightRequests = requestRows.filter((r: any) => r.status !== "closed");
-  const freightRequestIds = new Set(requestRows.map((r: any) => String(r.id)));
 
   const { data: partnerFacts, error: factsErr } = await args.serviceClient
     .from("external_quote_response_facts")
-    .select("id, request_id, fact_key, validation_status")
+    .select("id, request_id, fact_key, validation_status, source_excerpt, proposed_value_number, proposed_value_text")
     .eq("case_id", args.case_id);
 
   if (factsErr) {
@@ -3909,16 +3946,17 @@ export async function ensureExportSeaFreightPartnerOrchestration(args: {
     return result;
   }
 
-  const hasFreightFact = (partnerFacts || []).some((f: any) => {
-    const factKey = String(f.fact_key || "").trim();
-    const status = String(f.validation_status || "").trim();
-    if (status !== "validated") return false;
-    if (!EXPORT_SEA_FREIGHT_PARTNER_FACT_KEYS.has(factKey)) return false;
-    const requestId = String(f.request_id || "");
-    return freightRequestIds.size === 0 || freightRequestIds.has(requestId);
-  });
+  const { data: lotRows, error: lotsErr } = await args.serviceClient
+    .from("quote_request_lines")
+    .select("line_index")
+    .eq("case_id", args.case_id);
 
-  const covered = hasFreightFact;
+  if (lotsErr) {
+    console.warn("[EXPORT-SEA-FREIGHT] Failed to read request lines:", lotsErr.message);
+    return result;
+  }
+
+  const covered = exportSeaFreightCovered(requestRows, partnerFacts || [], (lotRows || []).map((lot: any) => lot.line_index));
   result.coveredByPartnerFact = covered;
 
   const { data: existingGap } = await args.serviceClient

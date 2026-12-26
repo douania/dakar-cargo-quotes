@@ -23,6 +23,9 @@ function firmExport(s: State) {
   s.tables.quote_facts = [fact('service.package', 'EXPORT_SENEGAL'), fact('routing.incoterm', 'FOB'), fact('routing.final_destination', 'Dakar'),
     fact('cargo.weight_kg', 25000), fact('cargo.description', 'SYNTHETIC GOODS'), fact('cargo.containers', [{ type: '20DV', quantity: 1 }])];
   s.tables.case_timeline_events = [];
+  // V2 (B2) : fret au périmètre, donc offre partenaire validée ; sans elle, run-pricing refuse le dossier (export_freight_reintroduction).
+  s.tables.external_quote_requests = [{ id: 'freight-offer', case_id: 'fixture-case', purpose: 'freight_rate', status: 'facts_validated', is_selected: true }];
+  s.tables.external_quote_response_facts = [{ id: 'freight-fact', case_id: 'fixture-case', request_id: 'freight-offer', fact_key: 'cargo.freight_cost', validation_status: 'validated', proposed_value_number: 1200 }];
 }
 function twoLots(s: State) {
   firmAir(s); setFact(s, 'service.package', 'AIR_IMPORT_DAP'); setFact(s, 'routing.incoterm', 'DAP');

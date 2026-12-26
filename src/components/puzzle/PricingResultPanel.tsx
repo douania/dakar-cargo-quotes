@@ -454,6 +454,12 @@ export function PricingResultPanel({ caseId, latestEstimateAt, isLocked = false,
                       <span className="flex items-center gap-2">
                         <Package className="h-4 w-4 text-blue-500" />
                         <span className="font-medium">{lot.label || `Lot ${lot.lot_index}`}</span>
+                        {/* Lot 2.2 bis (F10) : destination propre au lot ; absente des calculs antérieurs. */}
+                        {lot.routing && (
+                          <span className={lot.routing.destination ? 'text-sm text-muted-foreground' : 'text-sm text-amber-700 dark:text-amber-300'} title={lot.routing.note || undefined}>
+                            → {lot.routing.destination || 'destination à confirmer'}
+                          </span>
+                        )}
                         <Badge variant="secondary" className="text-xs">{lotLines.length} lignes</Badge>
                         <span className="text-sm text-muted-foreground">
                           {formatAmount(lotTotals.ht)} {lotTotals.currency || 'XOF'} HT

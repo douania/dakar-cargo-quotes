@@ -147,6 +147,14 @@ export function scenarioPricingCodeMessage(code: string): string {
       return "Le calcul PAD par groupe est disponible pour l’estimation maritime (import ou transit) DAP uniquement (pas CIF/CFR/FOB ni package DDP). Les choix PAD ne peuvent pas être ignorés : réviser le scénario pour revenir explicitement en v2, ou le rattacher à un périmètre DAP. Les révisions enregistrées restent inchangées.";
     case "QUOTATION_ENGINE_MODE_NOT_ACKNOWLEDGED":
       return "Le moteur ne confirme pas le mode estimation DAP. Aucun montant retenu ; vérifier la concordance des versions déployées.";
+    case "QUOTATION_ENGINE_DTHC_FAMILY_NOT_ACKNOWLEDGED":
+      return "Le moteur ne confirme pas la famille de manutention décidée. Aucun montant retenu ; vérifier la concordance des versions déployées.";
+    case "SCENARIO_DTHC_FAMILY_INVALID":
+      return "Famille de manutention non reconnue : choisir BASIC, STANDARD, REEFER, DANGEROUS ou SPECIAL avant calcul.";
+    case "SCENARIO_DTHC_FAMILY_CHANGED":
+      return "Ce scénario remplace explicitement la famille de manutention du dossier ; la décision et le calcul du dossier restent inchangés.";
+    case "SCENARIO_DTHC_FAMILY_CONFLICT":
+      return "La famille de manutention décidée au dossier ne s’applique plus aux hypothèses de ce scénario : manutention à confirmer, exclue du sous-total.";
     case "SCENARIO_CARGO_V2_REQUIRED":
       return "Recalcul à conteneurs : créer une révision maritime v2 et vérifier les hypothèses par lot. Les résultats historiques restent conservés.";
     case "SCENARIO_DG_FACTS_UNSCOPED":

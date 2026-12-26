@@ -20,6 +20,7 @@ import { handleCors } from "../_shared/cors.ts";
 import { resolveCommercialTotalPresentation } from "../_shared/commercial-total-presentation.ts";
 import { withCustomsEstimateQualification } from "../_shared/customs-basis.ts";
 import { quotationWeightNotices } from "../_shared/quotation-weight-basis.ts";
+import { distinctLotRoutes } from "../_shared/lot-destination.ts";
 import { isToConfirmLine, lotSubtotalLabel } from "../_shared/quotation-line-status.ts";
 import { classifyClientLine, clientLineLabel, createRawLineLookup, projectClientQuote } from "../_shared/client-quote-projection.ts";
 import {
@@ -636,10 +637,15 @@ export async function generateDraftPdf(snapshot: any, caseId: string): Promise<U
   y -= lineHeight;
     const routeParts = [snapshot.inputs?.origin, snapshot.inputs?.destination].filter(Boolean)
       .filter((place, i, places) => i === 0 || String(place).trim().toLowerCase() !== String(places[i - 1]).trim().toLowerCase());
-  currentPage.drawText(sanitize(routeParts.join(' -> ') || 'Non specifie'), {
-    x: margin, y, size: 10, font, color: black,
-  });
-  y -= lineHeight;
+  // Lot 2.2 bis (F10) : des lots livrés à des endroits différents ont chacun leur trajet.
+  const lotRoutes = distinctLotRoutes(snapshot.lots);
+  for (const route of lotRoutes.length ? lotRoutes.map(r => `${r.label} : ${[r.origin, r.destination].filter(Boolean).join(' -> ')}`) : [routeParts.join(' -> ') || 'Non specifie']) {
+    ensureSpace(lineHeight);
+    currentPage.drawText(sanitize(route), {
+      x: margin, y, size: 10, font, color: black,
+    });
+    y -= lineHeight;
+  }
   if (snapshot.inputs?.incoterm) {
     currentPage.drawText(sanitize(`Incoterm: ${snapshot.inputs.incoterm}`), {
       x: margin, y, size: 10, font, color: black,

@@ -6,6 +6,7 @@ import { readTerminalOperationMode, resolveTerminalOperationBlockers } from "../
 import { LOCAL_TRANSPORT_ESTIMATE_KEY } from "../_shared/local-transport-estimate.ts";
 import { CONTAINER_STAY_KEY } from "../_shared/container-stay-estimate.ts";
 import { STORAGE_POLICY } from "../_shared/storage-rate-estimate.ts";
+import { DTHC_FAMILY_KEY } from "../_shared/scenario-dthc-family.ts";
 
 /**
  * P1-A4 — domaine pur du pricing isolé par scénario.
@@ -46,6 +47,7 @@ const REQUEST_KEYS = new Set([
 export const SCENARIO_PRICING_FACT_KEYS = new Set([
   CONTAINER_STAY_KEY,
   LOCAL_TRANSPORT_ESTIMATE_KEY,
+  DTHC_FAMILY_KEY,
   "routing.origin_port",
   "routing.origin_airport",
   "routing.destination_port",

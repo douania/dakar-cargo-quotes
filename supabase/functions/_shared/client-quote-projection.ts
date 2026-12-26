@@ -10,6 +10,7 @@ import { tariffReferenceNotice } from "./selected-tariff-reference.ts";
  */
 import { isToConfirmLine } from "./quotation-line-status.ts";
 import { quotationWeightNotices } from "./quotation-weight-basis.ts";
+import { distinctLotRoutes } from "./lot-destination.ts";
 import { readOperatorBasis } from "./operator-quotation-basis.ts";
 
 type Row = Record<string, unknown>;
@@ -394,6 +395,12 @@ function legacyBases(inputs: Row, lotEquipment: string[] = []): string[] {
   return out;
 }
 
+/** Lots delivered to different places: one route per lot, null when the version has a single route. */
+function lotRouteBases(snapshot: Row): string[] | null {
+  const routes = distinctLotRoutes(snapshot.lots), incoterm = str(row(snapshot.inputs).incoterm);
+  return routes.length ? routes.map(r => `Trajet ${r.label.toLowerCase()} : ${quotationRoute(r).join(" → ")}${incoterm ? ` (${incoterm})` : ""}`) : null;
+}
+
 /** Only adjacent repeated places are removed; intermediate stops are never invented. */
 export function quotationRoute(inputsValue: unknown): string[] {
   const inputs = row(inputsValue);
@@ -437,10 +444,11 @@ export function projectClientQuote(snapshotValue: unknown): ClientQuoteProjectio
     const cargoBasis = readQuotationCargoBasis(row(snapshot.inputs).cargo_basis);
     if (cargoBasis) {
       const inputs = row(snapshot.inputs);
-      bases.push(...legacyBases({ origin: inputs.origin, destination: inputs.destination, incoterm: inputs.incoterm }));
+      bases.push(...lotRouteBases(snapshot) ?? legacyBases({ origin: inputs.origin, destination: inputs.destination, incoterm: inputs.incoterm }));
       bases.push(...quotationCargoBasisText(cargoBasis));
     } else {
-      bases.push(...legacyBases(row(snapshot.inputs), legacyLotEquipment(snapshot, rawLines)));
+      const routes = lotRouteBases(snapshot), inputs = row(snapshot.inputs);
+      bases.push(...routes ?? [], ...legacyBases(routes ? { ...inputs, origin: null, destination: null, incoterm: null } : inputs, legacyLotEquipment(snapshot, rawLines)));
     }
   }
   const distances = new Map<string, string[]>();

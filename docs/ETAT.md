@@ -1,39 +1,68 @@
-# État du projet — 24 décembre 2026
+# État du projet — 26 décembre 2026
 
 Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Dernier commit vérifié sur `work` :** `bcacaec`, local et GitHub, le 24/12
-  (lot 2.2, garanties et tests). Dernier changement applicatif : `2ab4c03`.
-- **CI :** réussie sur `bcacaec` (exécution 51601405507), constatée le 24/12.
-  Synchronisation Lovable de ce commit constatée le même jour.
-- **Dernier déploiement Cloud :** 24/12 à 12:47 UTC, lot 1 bis : `data-admin`,
-  `data-query`, `analyze-pricing-patterns`, `generate-reply-draft`.
+- **Dernière publication Git :** le commit qui porte cette version du fichier, F10 à
+  F13 (lot 2.2 bis, V5), 26/12. Contre-revue PASS. **Non déployé.** Sa CI se lit sur
+  GitHub ; aucune synchronisation Lovable constatée.
+- **Commit précédent, seul déployé :** `8d4b837` (T1 à T9), CI réussie (exécution
+  51624073009) et synchronisation Lovable constatées le 24/12.
+- **Dernier déploiement Cloud :** 24/12, 17:06-17:07 UTC, lot 2.2 bis depuis
+  `8d4b837` : `price-service-lines`, `quotation-engine`, `run-pricing`,
+  `run-scenario-pricing`, `simulate-fee-lines`. Cinq accusés sur cinq.
+- **Retour arrière, sous GO :** pour F10 à F13, `git revert` de leur commit, push, CI
+  verte, rien à redéployer. Pour T1 à T9, `git revert 8d4b837` ensuite, push, CI verte,
+  puis redéploiement de ces cinq fonctions.
 - **Limites :** sondes d'accès seulement (OPTIONS 200, POST sans compte 401) et
   accusé de Lovable. La version réellement en ligne n'est pas prouvable de
-  l'extérieur. Aucune recette connectée de ce lot.
-- **Projet Lovable :** privé, non publié au 02/11 selon la roadmap ; non revérifié.
+  l'extérieur.
+- **Recette connectée du lot 2.2 bis, 24/12, dossiers fictifs :** 12 scénarios.
+  Verdict de la contre-revue : FAIL. 8 acceptés, 3 en échec (S06, S07, S11),
+  1 bloqué (S05). Défauts F10 à F13, `docs/GARANTIES.md`.
+  Non testés : « Nouvelle demande » et l'analyse Railway.
+- **Projet Lovable :** site non publié, constaté le 24/12.
 
 ## GO actif
 - **Lot 2.2 : clos**, publié le 24/12.
-- **Lot 2.2 bis, montants et calculs, niveau 3 :** T1 à T9 corrigés localement.
-  Contre-revues d'Astra du 24/12 : devises et unités acceptées ; réponse
-  tarifaire mal formée (B3) et codes douaniers (B4) corrigés une seconde fois,
-  tests et CI locale réussis. Confirmation d'Astra limitée à B3 et B4, puis GO de
-  publication distinct, en attente. Rien n'est commité ni déployé.
-- Sans GO : dégel, base de données, déploiement, Cloud, tout autre lot, dont
+- **Lot 2.2 bis, montants et calculs, niveau 3 : ouvert** par décision de
+  l'utilisateur jusqu'à validation de F10 à F13. T1 à T9 publiés et déployés.
+- **F10 à F13, V5 :** corrigés, prouvés par des tests, contre-revue PASS et publiés sur
+  Git le 26/12. **Ni déployés, ni validés en recette :** le défaut existe toujours en
+  ligne.
+- Sans GO : dégel général, base de données, déploiement, Cloud, tout autre lot, dont
   2.2 ter (F1 à F9).
 
 ## À trancher
 Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification, sauf mention :
-- **Publication du lot 2.2 bis**, après contre-revue : toutes les fonctions qui
-  importent les modules partagés modifiés se déploient ensemble.
-- Barèmes sans date d'effet dans le Cloud : ils deviendront « à confirmer ».
-  Les compter avant publication demande un GO de lecture.
-- Tarif unitaire du catalogue dont l'unité diffère de celle de la règle du
-  service : il passera « à confirmer ». Nombre inconnu ; Astra recommande un
-  inventaire Cloud en lecture seule avant déploiement, sous GO spécifique.
+- **F10 à F13, un GO par étape :** déploiement commun de `run-pricing`, `quotation-engine`, `run-scenario-pricing`,
+  `build-case-puzzle`, `generate-quotation-version`,
+  `export-quotation-version-pdf` et `create-quotation-email-draft`, puis recette
+  complémentaire S05, S06, S07 et S11, puis clôture.
+- **Destination d'un lot contraire à une décision de l'opérateur (F10) :** le lot
+  reste réservé ; l'écran ne permet pas de saisir une destination par lot.
+- **Prix du fret export :** une fois l'offre partenaire validée, le devis garde le prix
+  du catalogue, pas celui de l'offre (lu le 26/12). Lequel doit faire foi ?
+- **Dossiers de recette à traiter sous GO distinct :** 10 dossiers
+  RECETTE-22BIS-V3, 9 calculs, 9 versions, 8 PDF, 1 scénario et son calcul,
+  1 brouillon de demande partenaire. Aucun envoi.
+- **Multi-lot :** honoraires et frais d'agence facturés une fois par lot (S06).
+- **Franchise frigorifique :** 30 000 XOF pour un 40 pieds et 15 000 pour un
+  20 pieds, tous deux « par EVP et par jour » : unité à confirmer.
+- **PDF provisoire :** il annonce « TOTAL A PAYER FERME », l'écran « Total
+  partiel ». Libellé à choisir ; un service retiré n'y est pas mentionné.
+- **Franchise de magasinage :** mise en réserve acceptée le 24/12 pour les
+  conteneurs hors frigorifiques (PAD 15 jours, DPW 10 jours : laquelle, et
+  quand ?), les véhicules (trois gabarits, gabarit non lu par le moteur), le
+  vrac (cherché à tort dans le barème des conteneurs vides) et la marchandise
+  non précisée. Total inchangé : cette ligne valait 0.
+- **Magasinage Dakar Terminal :** la provision de 3 jours supposés sort du
+  total tant que personne ne la valide (12 tarifs P1).
+- Inventaire Cloud du 24/12, lecture seule, lignes actives : aucun tarif sans
+  date, périmé, futur ou en double contradictoire, hors franchise ci-dessus et
+  50 des 60 transports locaux sans date, toujours servis (règle inchangée) ;
+  aucun prix unitaire au catalogue ; aucune devise illisible.
 - Valeur en douane non détaillée par article : la répartition à parts égales
   reste annoncée « calculée ». La garder, ou la passer « à confirmer » ?
 - `generate-response` : devise et montants inconnus mal présentés à l'IA dans
@@ -45,7 +74,6 @@ Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification,
 - Limites d'essieux T12S4 : sources contradictoires.
 - Dossier GoTrans : faits des pièces jointes à vérifier.
 - Dossier sans fait ni document : recette à refaire.
-- PDF mono-lot : recette connectée à faire.
 - RoRo/ConRo : barème Dakar Terminal manquant.
 - `.env` suivi par Git alors que le backlog (SEC-001) dit le contraire :
   confirmer qu'il ne contient que des valeurs publiques.

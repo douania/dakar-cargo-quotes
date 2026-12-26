@@ -426,6 +426,7 @@ Deno.serve(async (req) => {
       snapshot.lots = outputsJson.lots.map((lot: any) => ({
         lot_index: lot.lot_index ?? 0,
         label: lot.label ?? `Lot ${lot.lot_index ?? '?'}`,
+        ...(lot.routing ? { routing: lot.routing } : {}),
         lines: Array.isArray(lot.lines) ? lot.lines.map((l: any) => ({
           service_code: l.service_code || l.charge_code || 'LINE',
           // MULTI-LOT-TERMINAL-1: same label fallback as mono-lot lines, so a service priced only by

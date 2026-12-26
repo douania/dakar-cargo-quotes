@@ -4,6 +4,9 @@ import { partialDestinationDdpEligible } from "../_shared/partial-destination-qu
 import { readOverridesFromFacts, resolveEffectiveServiceKeys } from "../_shared/service-scope.ts";
 import { knownHsTaxProfile, equivalentHsTaxation, type HsTaxEquivalence } from "../_shared/hs-tax-profile.ts";
 import { confirmedXofAmount, isTariffInForce, reserveForeignCurrencyLine, reserveLine, selectCurrentCarrierCharges, selectCurrentTariff } from "../_shared/billable-amount.ts";
+import { priceCarrierCharge } from "../_shared/carrier-charge-pricing.ts";
+import { detectTransitCountry, TRANSIT_COUNTRIES } from "../_shared/transit-destination.ts";
+import { assertScenarioDthcFamily, scenarioDthcFamilyConflict, scenarioDthcFamilyNote, type ScenarioDthcFamily } from "../_shared/scenario-dthc-family.ts";
 import { requireUser } from "../_shared/auth.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { createSupabaseClient } from "../_shared/supabase.ts";
@@ -380,6 +383,8 @@ interface QuotationRequest {
   // Opt-in réservé au calcul isolé v2 ; aucune relaxation du devis canonique.
   scenarioPricingMode?: 'DAP_SERVICES_ONLY';
   scenarioCargoContext?: ScenarioCargoContext;
+  // Lot 2.2 bis (F11) : famille DPW du dossier ou du scénario, avec son origine ; jamais dthcFamily.
+  scenarioDthcFamily?: ScenarioDthcFamily;
   imoGoodsPlan?: ImoGoodsPricingPlan;
   // Paramètres de la demande
   originPort?: string;
@@ -474,8 +479,9 @@ interface QuotationLine {
   amount: number | null;
   currency: string;
   unit?: string;
-  quantity?: number;
-  source: QuotationLineSource & { firm_eligible?: boolean };
+  quantity?: number | null;
+  unitPrice?: number | null;
+  source: QuotationLineSource & { firm_eligible?: boolean; note?: string; technical_reason?: string; reserve_code?: string };
   notes?: string;
   stay_information?: StayInformation;
   isEditable: boolean;
@@ -537,31 +543,6 @@ interface CAFInfo {
 // =====================================================
 // TRANSIT DESTINATION DETECTION
 // =====================================================
-const TRANSIT_COUNTRIES = ['MALI', 'MAURITANIE', 'GUINEE', 'BURKINA', 'NIGER', 'GAMBIE'];
-
-// Mali cities for detection
-const MALI_CITIES = [
-  'BAMAKO', 'SIKASSO', 'KAYES', 'KATI', 'KOULIKORO', 'SIRAKORO', 'TIAKADOUGOU',
-  'SEGOU', 'SÉGOU', 'MOPTI', 'GAO', 'TOMBOUCTOU', 'TIMBUKTU', 'KIDAL', 
-  'KOUTIALA', 'NIONO', 'DJENNE', 'DJENNÉ', 'KENIEBA', 'KÉNIÉBA', 'KITA'
-];
-
-function detectTransitCountry(destination: string): string | null {
-  const destUpper = destination.toUpperCase();
-  for (const country of TRANSIT_COUNTRIES) {
-    if (destUpper.includes(country)) {
-      return country;
-    }
-  }
-  // Check Mali cities specifically
-  for (const city of MALI_CITIES) {
-    if (destUpper.includes(city)) {
-      return 'MALI';
-    }
-  }
-  return null;
-}
-
 function isTransitDestination(destination: string): boolean {
   return detectTransitCountry(destination) !== null;
 }
@@ -1034,7 +1015,7 @@ function isAmbiguousCarrierPortCharge(charge: any): boolean {
 function evaluateCarrierChargeSafety(
   charge: any,
   metrics: { totalCnt: number; cnt20: number; cnt40: number; totalEVP: number; isIMO: boolean; isHazmat: boolean },
-): { status: 'FIRM'; amount: number } | { status: 'TO_CONFIRM'; note: string } {
+): { status: 'FIRM'; amount: number } | { status: 'TO_CONFIRM'; note: string; foreignCurrency?: boolean } {
   const method = normalizeCarrierPortChargeText(charge?.calculation_method);
   const currencyRaw = charge?.currency;
   const currency = normalizeCarrierPortChargeText(currencyRaw);
@@ -1060,9 +1041,12 @@ function evaluateCarrierChargeSafety(
 
   // Rule 1 — Foreign currency (Patch A: EUR & USD both TO_CONFIRM, no conversion here).
   if (!['XOF', 'FCFA', 'CFA'].includes(currency)) {
-    return toConfirm(
-      `Carrier charge devise étrangère (${currencyRaw ?? 'inconnue'}): conversion/validation requise avant montant ferme. charge_code=${codeLabel}`,
-    );
+    return {
+      ...toConfirm(
+        `Carrier charge devise étrangère (${currencyRaw ?? 'inconnue'}): conversion/validation requise avant montant ferme. charge_code=${codeLabel}`,
+      ),
+      foreignCurrency: currencyRaw !== null && currencyRaw !== undefined,
+    };
   }
 
   // Rule 3 — PERCENTAGE never becomes a flat amount.
@@ -1364,6 +1348,8 @@ export async function generateQuotationLines(
   const goodsPlan = request.imoGoodsPlan;
   const scenarioPlan = request.scenarioCargoContext
     ? assertScenarioCargoContext(request.scenarioCargoContext, request.containers || []) : null;
+  const scenarioFamily = assertScenarioDthcFamily(request.scenarioDthcFamily);
+  if (scenarioFamily && !scenarioPlan) throw new Error('SCENARIO_CARGO_CONTEXT_CONFLICT');
   if (scenarioPlan && (goodsPlan || request.transportMode !== 'maritime' || request.dthcFamily ||
     request.isIMO !== undefined || request.isHazmat !== undefined || request.imoClass !== undefined ||
     request.weightTonnes !== undefined || request.weightPerContainerKg !== undefined ||
@@ -1493,11 +1479,16 @@ export async function generateQuotationLines(
     // qui rend un montant DÉJÀ multiplié par les EVP — pas de getEVPMultiplier ici.
     // Estimate only: price the documented ordinary basis without declaring this
     // group non-DG. A separate unresolved supplement keeps the uncertainty visible.
-    const unknownDangerBase = servicesOnly && scenarioGoods?.dangerous === null &&
+    const familyConflict = scenarioFamily && scenarioGoods ? scenarioDthcFamilyConflict(scenarioFamily, container.type, scenarioGoods.dangerous) : null;
+    const unknownDangerBase = servicesOnly && scenarioGoods?.dangerous === null && !familyConflict &&
       normalizeDpwDthcFamily(request.dthcFamily) !== 'DANGEROUS';
-    const standardFamilyAssumption = servicesOnly && scenarioGoods && scenarioGoods.dangerous !== true &&
+    // Lot 2.2 bis (F11) : l'hypothèse STANDARD ne vaut qu'en l'absence de famille connue.
+    const standardFamilyAssumption = !scenarioFamily && servicesOnly && scenarioGoods && scenarioGoods.dangerous !== true &&
       !normalizeDpwDthcFamily(request.dthcFamily) && resolveContainerProfile(container.type)?.equipment === 'DRY';
-    const dthc = scenarioGoods?.dangerous === null && !unknownDangerBase
+    const dthc = familyConflict
+      ? { status: 'TO_CONFIRM' as const, code: 'SCENARIO_DTHC_FAMILY_CONFLICT', reason: scenarioFamily!.family,
+          message: `${scenarioDthcFamilyNote(scenarioFamily!)} Elle ne s'applique plus : ${familyConflict}. Manutention à confirmer.` }
+      : scenarioGoods?.dangerous === null && !unknownDangerBase
       ? { status: 'TO_CONFIRM' as const, code: 'SCENARIO_DG_UNKNOWN', reason: 'SCENARIO_DG_UNKNOWN', message: 'Danger du lot inconnu ; aucun tarif ordinaire présumé.' }
       : resolveDpwDthcTariff(thcTariffs, {
       scope: effectiveOperationType === 'IMPORT' ? 'import' : String(effectiveOperationType).toLowerCase(),
@@ -1505,7 +1496,7 @@ export async function generateQuotationLines(
       // A global description containing IMO must not reclassify a non-DG group.
       cargoDescription: goods || scenarioGoods ? undefined : request.cargoDescription,
       // DTHC-3 : famille opérateur prioritaire ; null => inférence inchangée (fail-closed)
-      family: normalizeDpwDthcFamily(request.dthcFamily) ??
+      family: scenarioFamily?.family ?? normalizeDpwDthcFamily(request.dthcFamily) ??
         (standardFamilyAssumption ? 'STANDARD' : null),
       isDangerous: scenarioGoods ? scenarioGoods.dangerous === true : goods ? goods.dangerous : request.isIMO === true || request.isHazmat === true,
       asOfDate: new Date().toISOString().split('T')[0],
@@ -1522,9 +1513,9 @@ export async function generateQuotationLines(
         unit: 'EVP',
         quantity: dthc.evpQuantity,
         containerType: container.type,
-        ...(goods || scenarioGoods ? { notes: `${goodsNote}${unknownDangerBase ? ` Base indicative famille ${dthc.family} ; le caractère non dangereux n’est pas confirmé. Supplément IMO éventuel non compris.` : standardFamilyAssumption ? ' Famille STANDARD retenue comme hypothèse d’estimation, non comme classification confirmée.' : ''}` } : {}),
+        ...(goods || scenarioGoods ? { notes: `${goodsNote}${unknownDangerBase ? ` Base indicative famille ${dthc.family} ; le caractère non dangereux n’est pas confirmé. Supplément IMO éventuel non compris.` : standardFamilyAssumption ? ' Famille STANDARD retenue comme hypothèse d’estimation, non comme classification confirmée.' : ''}${scenarioFamily ? ` ${scenarioDthcFamilyNote(scenarioFamily)}` : ''}` } : {}),
         source: {
-          type: unknownDangerBase || standardFamilyAssumption ? 'CALCULATED' : 'OFFICIAL',
+          type: unknownDangerBase || standardFamilyAssumption || scenarioFamily?.origin === 'DOSSIER_FACT' ? 'CALCULATED' : 'OFFICIAL',
           reference: dthc.tariff.source_document || 'DP World Dakar 2025',
           confidence: 1.0,
           validUntil: dthc.tariff.expiry_date ?? undefined
@@ -1710,17 +1701,25 @@ export async function generateQuotationLines(
       });
 
       if (safety.status === 'TO_CONFIRM') {
+        const label = charge.charge_name || charge.charge_code || 'Carrier charge to confirm';
+        // Lot 2.2 bis (F13) : devise étrangère — quantité selon la méthode du tarif, total dans la devise d'origine.
+        const sizeCode = String(charge.charge_code ?? '');
+        const foreign = safety.foreignCurrency ? priceCarrierCharge(charge, !/^PER_CNT$|^PER_CONTAINER$/i.test(String(charge.calculation_method ?? '').trim()) ? containers
+          : containers.filter(c => sizeCode.includes('20') ? !c.type.includes('40') : sizeCode.includes('40') ? c.type.includes('40') : true),
+          { firmEvidence: new Set(['official', 'validated_internal']) }) : null;
         lines.push({
           id: `carrier_${String(charge.charge_code || 'unknown').toLowerCase()}_to_confirm_${lines.length}`,
           bloc: 'operationnel',
           category: 'Compagnie Maritime',
-          description: charge.charge_name || charge.charge_code || 'Carrier charge to confirm',
-          amount: null,
-          currency: charge.currency ?? 'XOF',
+          description: foreign ? `${label} — À confirmer : ${foreign.reason}` : label,
+          amount: foreign?.amount ?? null,
+          currency: foreign?.currency ?? charge.currency ?? 'XOF',
+          ...(foreign ? { quantity: foreign.quantity, unitPrice: foreign.unitPrice, ...(foreign.unit ? { unit: foreign.unit } : {}) } : {}),
           source: {
             type: 'TO_CONFIRM',
             reference: safety.note,
-            confidence: 0
+            confidence: 0,
+            ...(foreign ? { note: foreign.reason ?? undefined, technical_reason: foreign.technicalReason ?? undefined, reserve_code: foreign.reserveCode ?? undefined } : {})
           },
           notes: safety.note,
           isEditable: true
@@ -3040,6 +3039,7 @@ export async function handleRequest(req: Request): Promise<Response> {
             ...zoneMetadata,
             exceptional,
             ...(servicesOnly ? { estimate_mode: 'DAP_SERVICES_ONLY', totals_scope: 'PRICED_SERVICES_ONLY', duties_excluded: true } : {}),
+            ...(request.scenarioDthcFamily ? { scenario_dthc_family: request.scenarioDthcFamily.family } : {}),
             caf: caf ? {
               value: caf.cafValue,
               method: caf.method

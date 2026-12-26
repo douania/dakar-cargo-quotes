@@ -41,6 +41,7 @@ type ResponseFactRow = {
   request_id: string;
   fact_key: string;
   validation_status: string;
+  proposed_value_number: number;
 };
 
 class QueryBuilder {
@@ -217,6 +218,7 @@ function responseFact(
     request_id,
     fact_key,
     validation_status,
+    proposed_value_number: 1200,
   };
 }
 
