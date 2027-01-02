@@ -6,8 +6,8 @@ L'identité du client et les pièces du dossier restent hors du dépôt.
 
 ## Point de reprise — 2 janvier 2027
 
-**Étape 1, sécurisation locale du fret terminée · prochaine action : vérifier
-les prérequis de la migration 1 (étape 3), puis la réaliser sous GO distinct.** Le devis pilote reste à produire. Garder la
+**Étape 1, sécurisation locale du fret terminée · prochaine action : arrêter
+le format d'envoi de la migration 1 (étape 3), puis la réaliser sous GO distinct.** Le devis pilote reste à produire. Garder la
 préparation de la modernisation IA en parallèle (étape 2).
 **Aucune déviation active.**
 
@@ -18,7 +18,8 @@ ligne. L'[état documenté](ETAT.md) indique un déploiement depuis `8d4b837` ;
 F10 à F13 (`76ad1b0`) sont aussi publiés sans être déployés. Le relevé du Cloud,
 fait le 2 janvier en lecture seule, a montré que la migration 1 d'origine
 échouerait en ligne. Sa correction a passé la contre-revue ; elle est publiée sur Git
-avec ce plan, sans migration, suspension ni déploiement.
+(`6cae39a`, CI réussie), sans migration, suspension ni déploiement. Les prérequis
+relevés le même jour sont favorables ; leur contre-revue est attendue.
 
 **Résultats vérifiés localement, contre-revue close (PASS) le 2 janvier**
 
@@ -31,7 +32,7 @@ avec ce plan, sans migration, suspension ni déploiement.
 
 Limites conservées : [GARANTIES.md](GARANTIES.md), section fret export.
 
-**Conditions pour intégrer.** Prérequis vérifiés, puis migration 1 avec suspension
+**Conditions pour intégrer.** Format d'envoi arrêté, puis migration 1 avec suspension
 des versions de fret export, déploiement, migration 2 et recette, chacun sous son GO. Ordre exact dans ETAT.md.
 
 ## Parcours vers le devis
@@ -44,7 +45,7 @@ sa preuve métier est disponible. Le nombre de tests ne mesure pas l'avancement.
 |---|---|---|---|
 | 1 · Sécuriser le chiffrage | Une offre partenaire reste un coût interne. La quantité couverte est explicite et la décision de vente reste valable, même après une relance ou une modification concurrente. | **Acquis localement, à confirmer sur la version intégrée.** Fret export publié sur Git, B1, B3 et B6 clos en contre-revue le 2 janvier. | Aucune correction ouverte. Confirmer le comportement sur la version intégrée, à l'étape 3. |
 | 2 · Fiabiliser la lecture du dossier, en parallèle | L'opérateur peut retrouver la source de chaque fait retenu et repérer une lecture partielle, un conflit ou un repli. | **Diagnostic réalisé.** Modèle observé et perte de contexte reproduite. Correction non validée. | Conserver la même référence IA. Évaluer sur le parcours utile les pertes et les replis décrits ci-dessous. Corriger sous GO ce qui compromet le devis. Réserver les autres améliorations au backlog. |
-| 3 · Réunir la version intégrée | L'interface privée, les fonctions de calcul et le schéma utilisé appliquent les mêmes décisions et produisent des montants cohérents. | **Prochaine action.** Inventaire du Cloud fait et publication Git faite (`bb01a8c`, puis correction de la migration 1) ; migration, suspension, déploiement et recette NOT_RUN. La recette précédente n'a pas validé S05, S06, S07 et S11. | Vérifier les prérequis de la migration 1, puis la réaliser sous GO distinct, avec la suspension dans la même transaction. Ordre et retour arrière dans ETAT.md. Sous les GO applicables, rapprocher le SHA de l'interface, les versions des fonctions, le schéma et les protections actives. Rejouer les quatre scénarios sur cette même version et vérifier le résultat métier. |
+| 3 · Réunir la version intégrée | L'interface privée, les fonctions de calcul et le schéma utilisé appliquent les mêmes décisions et produisent des montants cohérents. | **Prochaine action.** Inventaire du Cloud fait et publication Git faite (`bb01a8c`, puis `6cae39a`) ; prérequis de la migration 1 relevés ; migration, suspension, déploiement et recette NOT_RUN. La recette précédente n'a pas validé S05, S06, S07 et S11. | Arrêter le format d'envoi de la migration 1, puis la réaliser sous GO distinct, avec la suspension dans la même transaction. Ordre et retour arrière dans ETAT.md. Sous les GO applicables, rapprocher le SHA de l'interface, les versions des fonctions, le schéma et les protections actives. Rejouer les quatre scénarios sur cette même version et vérifier le résultat métier. |
 | 4 · Établir la référence du pilote Z | Un seul dossier réel, daté et autorisé, avec les sources utiles, le périmètre demandé et une grille de contrôle indépendante de l'IA. | **À désigner.** Aucune pièce réelle ouverte pour cette préparation. | Sous GO de lecture délimité, identifier le dossier et ses pièces. Relever indépendamment les faits, les services, les tarifs applicables et les inconnues dans l'espace autorisé. |
 | 5 · Produire le devis dans DCQ | Depuis l'entrée normale de l'application, obtenir un brouillon interne chiffré avec ses réserves et les questions restant à poser. | **Non réalisé.** Recette réelle NOT_RUN. | Sous GO de recette, utiliser la version intégrée et le dossier retenu. Vérifier les sources lues, les corrections humaines et les décisions de vente avant le calcul. Garder le brouillon interne. |
 | 6 · Valider le jalon | Le responsable métier peut expliquer et reproduire chaque montant, chaque exclusion et chaque réserve. | **Non évalué.** Validation métier en attente du brouillon. | Rapprocher le devis de la référence indépendante selon les critères ci-dessous. Inscrire ici le verdict daté et la version vérifiée, sans donnée client. |

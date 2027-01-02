@@ -4,8 +4,9 @@ Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Correction de la migration 1 (B1), 02/01 :** accent détérioré en ligne, suspension préparée dans la même transaction.
-  Contre-revue PASS, 128 essais SQL locaux. Publication Git seule : **ni migration, ni suspension, ni déploiement.**
+- **Dernière publication Git :** `6cae39a`, 02/01, correction de la migration 1 (B1) : accent détérioré en ligne, suspension
+  préparée dans la même transaction. Contre-revue PASS, 128 essais SQL locaux, CI réussie (exécution 53320812614),
+  synchronisation Lovable constatée. Publication Git seule : **ni migration, ni suspension, ni déploiement.**
 - **Fret export publié sur Git :** `bb01a8c`, fret export (achat et vente séparés, B1 à B6), 02/01,
   suivie d'un commit documentaire. Contre-revue PASS, CI réussie (exécution 53314936375),
   synchronisation Lovable constatée. **Ni migré, ni déployé, ni en recette.**
@@ -16,11 +17,13 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
   commits antérieurs.
 - **Inventaire du Cloud, 02/01, lecture seule :** schéma des huit tables de B1 conforme au dépôt, sauf l'accent cité.
   Registre arrêté à `20261106120000`. Contre-revue PASS.
+- **Prérequis de la migration 1, 02/01, 16:02-16:05 UTC, lecture seule :** registre compatible, droits et politiques conformes,
+  aucun objet B1, verrous compatibles, sauvegarde du jour à 06:26 UTC. Contre-revue attendue. À relire juste avant la migration.
 - **Dernier déploiement Cloud :** 24/12, 17:06-17:07 UTC, lot 2.2 bis depuis
   `8d4b837` : `price-service-lines`, `quotation-engine`, `run-pricing`,
   `run-scenario-pricing`, `simulate-fee-lines`. Cinq accusés sur cinq.
-- **Retour arrière, sous GO :** dans l'ordre inverse de publication. Fret export : `git revert` du
-  commit documentaire, puis `git revert bb01a8c`, push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. **Dès la migration 1 appliquée, ce revert ne convient plus :** suspendre par le script de retour, puis publier un commit qui garde migrations et scripts. Pour F10 à F13, `git revert` de leur commit, push, CI
+- **Retour arrière, sous GO :** dans l'ordre inverse de publication. Correction de la migration 1 :
+  `git revert 6cae39a`. Fret export : `git revert` du commit documentaire, puis `git revert bb01a8c`, push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. **Dès la migration 1 appliquée, ce revert ne convient plus :** suspendre par le script de retour, puis publier un commit qui garde migrations et scripts. Pour F10 à F13, `git revert` de leur commit, push, CI
   verte, rien à redéployer. Pour T1 à T9, `git revert 8d4b837` ensuite, push, CI verte,
   puis redéploiement de ces cinq fonctions.
 - **Limites :** sondes d'accès seulement (OPTIONS 200, POST sans compte 401) et
@@ -45,7 +48,7 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
   2.2 ter (F1 à F9).
 
 ## Prochaines autorisations, dans l'ordre
-1. Prérequis de la migration 1, en lecture seule : registre, envoi en une seule transaction, droits, sauvegarde, verrous.
+1. Contre-revue des prérequis de la migration 1, puis choix du format d'envoi (« À trancher »).
 2. Première migration B1, `20261106130000`, seule et avec suspension des versions de fret export dans la même transaction
    (`scripts/freight-guards-sql/preparer.ts`). Jamais « toutes les migrations manquantes » : numéros du registre différents.
 3. Déploiement de dix fonctions, dans l'ordre : `quotation-engine`, `run-scenario-pricing`, `export-quotation-version-pdf`,
@@ -57,6 +60,9 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## À trancher
 Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification, sauf mention :
+- **Format d'envoi des migrations B1 :** l'éditeur SQL de Lovable ne garantit pas une transaction unique, et `preparer.ts`
+  contrôle la copie du registre, pas le texte exécuté. Recommandé : une seule instruction, qui contrôle le texte avant de
+  l'exécuter (essayée localement hors dépôt). Demande un GO de correction limité à `preparer.ts` et à son essai.
 - **F10 à F13, un GO par étape :** déploiement commun avec le fret export (liste ci-dessus), puis recette
   complémentaire S05, S06, S07 et S11, puis clôture.
 - **Destination d'un lot contraire à une décision de l'opérateur (F10) :** le lot
