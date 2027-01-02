@@ -267,7 +267,7 @@ commerciale, `generate-quotation-version`, `qualify-quotation-minimal`,
   `export_freight_v2_closure` (f), 17 rouges sur 22 sur la V1 ; `export_freight_ai_confidentiality`
   (f), 9 rouges sur 10 sur la V1, 4 sur 5 sur la V2, 6 sur 6 sur la V3, 3 sur 3 sur la V4 ; `export_freight_v3_closure` (f), 19 rouges sur 20 sur la V2 ; `export_freight_v4_closure` (f), 5 rouges sur 6 sur la V3 ; `export_freight_v5_closure` (f), 4 sur 4 sur la V4 ; clôture : B6, 3 rouges sur 3 ; B3, 4 sur 4, puis 1 sur 1, 6 sur 7 et 2 sur 2 au fil des contre-revues ; `client-facing-context_test` (f) ; `export-freight-price_test` (f) ;
   écran, `FreightSale.test.tsx` (f). Verrous, transactions, droits et retour arrière : banc `scripts/freight-guards-sql`,
-  117 essais sur PostgreSQL 17 local, hors CI. Base en ligne : NOT_RUN.
+  128 essais sur PostgreSQL 17 local, hors CI, dont 11 sur la mise en service (définition relevée en ligne, suspension). Base en ligne : NOT_RUN.
 
 ### T1 à T9 : corrigés, publiés et déployés
 Recette connectée du 24/12, un dossier fictif par cas : comportement conforme pour

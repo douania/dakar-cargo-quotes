@@ -4,18 +4,23 @@ Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Dernière publication Git :** `bb01a8c`, fret export (achat et vente séparés, B1 à B6), 02/01,
+- **Correction de la migration 1 (B1), 02/01 :** accent détérioré en ligne, suspension préparée dans la même transaction.
+  Contre-revue PASS, 128 essais SQL locaux. Publication Git seule : **ni migration, ni suspension, ni déploiement.**
+- **Fret export publié sur Git :** `bb01a8c`, fret export (achat et vente séparés, B1 à B6), 02/01,
   suivie d'un commit documentaire. Contre-revue PASS, CI réussie (exécution 53314936375),
   synchronisation Lovable constatée. **Ni migré, ni déployé, ni en recette.**
 - **Publication précédente :** `76ad1b0`, F10 à F13 (lot 2.2 bis, V5), 26/12.
   Contre-revue PASS, CI réussie (exécution 51946141793). **Non déployé.**
-- **Seul commit déployé :** `8d4b837` (T1 à T9), CI réussie (exécution
-  51624073009) et synchronisation Lovable constatées le 24/12.
+- **Code en ligne, relevé du 02/01 (accusés Lovable, programme installé non lisible) :** `8d4b837` (T1 à T9) pour les
+  cinq fonctions ci-dessous seulement. Onze des quatorze fonctions du fret export et de F10 à F13 tournent sur des
+  commits antérieurs.
+- **Inventaire du Cloud, 02/01, lecture seule :** schéma des huit tables de B1 conforme au dépôt, sauf l'accent cité.
+  Registre arrêté à `20261106120000`. Contre-revue PASS.
 - **Dernier déploiement Cloud :** 24/12, 17:06-17:07 UTC, lot 2.2 bis depuis
   `8d4b837` : `price-service-lines`, `quotation-engine`, `run-pricing`,
   `run-scenario-pricing`, `simulate-fee-lines`. Cinq accusés sur cinq.
 - **Retour arrière, sous GO :** dans l'ordre inverse de publication. Fret export : `git revert` du
-  commit documentaire, puis `git revert bb01a8c`, push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. Pour F10 à F13, `git revert` de leur commit, push, CI
+  commit documentaire, puis `git revert bb01a8c`, push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. **Dès la migration 1 appliquée, ce revert ne convient plus :** suspendre par le script de retour, puis publier un commit qui garde migrations et scripts. Pour F10 à F13, `git revert` de leur commit, push, CI
   verte, rien à redéployer. Pour T1 à T9, `git revert 8d4b837` ensuite, push, CI verte,
   puis redéploiement de ces cinq fonctions.
 - **Limites :** sondes d'accès seulement (OPTIONS 200, POST sans compte 401) et
@@ -33,26 +38,26 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
   l'utilisateur jusqu'à validation de F10 à F13. T1 à T9 publiés et déployés.
 - **F10 à F13, V5 :** publiés sur Git, **ni déployés, ni validés en recette :** le défaut
   existe toujours en ligne.
-- **Fret export, achat et vente séparés, niveau 3 :** contre-revues closes, B1 à B6 fermés. Quatre étapes
-  distinctes : **publication Git** faite le 02/01 ; **migration SQL** B1 (2 fichiers) NOT_RUN ;
-  **déploiement** NOT_RUN ; **recette connectée** NOT_RUN. Aucun GO en cours pour les trois dernières.
+- **Fret export, achat et vente séparés, niveau 3 :** contre-revues closes, B1 à B6 fermés. Cinq étapes
+  distinctes : **publication Git** faite le 02/01 ; **migration SQL** B1 (2 fichiers) NOT_RUN ; **suspension** NOT_RUN ;
+  **déploiement** NOT_RUN ; **recette connectée** NOT_RUN. Aucun GO en cours pour les quatre dernières.
 - Sans GO : dégel général, base de données, déploiement, Cloud, tout autre lot, dont
   2.2 ter (F1 à F9).
 
 ## Prochaines autorisations, dans l'ordre
-1. Lecture seule du Cloud : schéma, migrations inscrites, droits et versions des fonctions, sans donnée client.
-   Elle fixe l'ordre exact migration et déploiement, et le retour arrière.
-2. Première migration B1, `20261106130000`.
-3. Déploiement des fonctions du fret export et de F10 à F13, nommées une à une.
+1. Prérequis de la migration 1, en lecture seule : registre, envoi en une seule transaction, droits, sauvegarde, verrous.
+2. Première migration B1, `20261106130000`, seule et avec suspension des versions de fret export dans la même transaction
+   (`scripts/freight-guards-sql/preparer.ts`). Jamais « toutes les migrations manquantes » : numéros du registre différents.
+3. Déploiement de dix fonctions, dans l'ordre : `quotation-engine`, `run-scenario-pricing`, `export-quotation-version-pdf`,
+   `create-quotation-email-draft`, `qualify-quotation-minimal`, `generate-reply-draft`, `generate-quotation-version`,
+   `manage-commercial-preparation`, `run-pricing`, `build-case-puzzle`.
 4. Seconde migration B1 (règle stricte), `20261106140000`, seulement après ce déploiement.
 5. Recette connectée S05, S06, S07 et S11 sur dossiers fictifs.
 6. Lecture délimitée du dossier pilote Z, puis devis provisoire interne.
 
 ## À trancher
 Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification, sauf mention :
-- **F10 à F13, un GO par étape :** déploiement commun de `run-pricing`, `quotation-engine`, `run-scenario-pricing`,
-  `build-case-puzzle`, `generate-quotation-version`,
-  `export-quotation-version-pdf` et `create-quotation-email-draft`, puis recette
+- **F10 à F13, un GO par étape :** déploiement commun avec le fret export (liste ci-dessus), puis recette
   complémentaire S05, S06, S07 et S11, puis clôture.
 - **Destination d'un lot contraire à une décision de l'opérateur (F10) :** le lot
   reste réservé ; l'écran ne permet pas de saisir une destination par lot.

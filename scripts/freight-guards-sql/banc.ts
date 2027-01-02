@@ -59,7 +59,8 @@ async function docker(args: string[], input?: string): Promise<string> {
   const r = await p.output(), text = new TextDecoder(); if (!r.success) throw new Error(text.decode(r.stderr)); return text.decode(r.stdout);
 }
 /** Applique un fichier SQL entier, comme lors d'une migration. L'erreur éventuelle est renvoyée telle quelle. */
-export const applyFile = (database: string, path: string) => docker(['exec', '-i', CONTAINER, 'psql', '-X', '-q', '-A', '-t', '-U', 'postgres', '-d', database, '-v', 'ON_ERROR_STOP=1'], Deno.readTextFileSync(path));
+export const applyText = (database: string, sql: string) => docker(['exec', '-i', CONTAINER, 'psql', '-X', '-q', '-A', '-t', '-U', 'postgres', '-d', database, '-v', 'ON_ERROR_STOP=1'], sql);
+export const applyFile = (database: string, path: string) => applyText(database, Deno.readTextFileSync(path));
 /** Bases d'essai sans B1 : elles servent de témoin. */
 const unprotected = new Set<string>();
 export const migration = (n: 1 | 2) => `supabase/migrations/${MIGRATIONS[n - 1]}.sql`;

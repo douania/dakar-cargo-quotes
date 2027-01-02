@@ -486,8 +486,9 @@ END $scenario_lock_order$;
 
 -- Même famille, trouvée par les essais aléatoires et présente avant B1 : choisir la version DÉJÀ sélectionnée écrit deux fois sa ligne.
 -- PostgreSQL revérifie alors la clé étrangère et demande le dossier, après qv_select_ ; les décisions font l'inverse. Une ligne ajoutée.
+-- La définition en ligne porte un accent détérioré (relevé du 02/01/2027) : lui seul est réparé avant le contrôle, qui reste exact.
 DO $selection_lock_order$
-DECLARE target regprocedure := 'public.select_quotation_version(uuid,uuid)'::regprocedure; definition text := replace(pg_get_functiondef(target), chr(13), '');
+DECLARE target regprocedure := 'public.select_quotation_version(uuid,uuid)'::regprocedure; definition text := replace(replace(pg_get_functiondef(target), chr(13), ''), 'sc' || chr(65533) || 'nario', 'scénario');
  anchor text := E'  PERFORM pg_advisory_xact_lock(hashtext(''qv_select_'' || p_case_id::text));';
 BEGIN
  IF md5(definition) <> '2b42f4fe913d6bb056641465ff7c6e0c' OR length(definition) - length(replace(definition, anchor, '')) <> length(anchor) THEN RAISE EXCEPTION 'Unexpected version selection definition'; END IF;
