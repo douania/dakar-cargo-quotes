@@ -10,9 +10,12 @@ import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { commercialPreparationSummary, parseCommercialAmount, reviseCommercialPreparation,
+import { commercialPreparationSummary, hasFreightSaleLine, parseCommercialAmount, reviseCommercialPreparation,
   type CommercialAction, type CommercialAmountBasis, type CommercialKind, type CommercialLine, type CommercialPreparation } from '@/lib/commercialPreparation';
 import type { AirTariffState } from '../../../supabase/functions/_shared/air-tariff';
+import { compareToCost, freightPurchaseOf, type FreightSaleDecision } from '../../../supabase/functions/_shared/export-freight-price';
+import { ADDITION_SERVICES, FREIGHT_RELATIONS, type AdditionService, type FreightRelation } from '../../../supabase/functions/_shared/freight-addition';
+import { FreightPurchaseSummary } from './FreightPurchaseSummary';
 
 interface Props {
   initial: CommercialPreparation;
@@ -46,6 +49,16 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
   const applicableRef = useRef<HTMLButtonElement>(null), notIncludedRef = useRef<HTMLButtonElement>(null);
   const normalizeLabel = (value: string) => value.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ').trim().toLocaleLowerCase('fr-FR');
   const similarLines = editing === 'add' && label.trim() ? draft.lines.filter(line => line.included && normalizeLabel(line.label) === normalizeLabel(label)) : [];
+  // Avec une ligne de fret export, une rubrique ajoutée déclare sa nature : le fret garde sa ligne unique.
+  const declaresService = editing === 'add' && kind === 'additional' && hasFreightSaleLine(draft);
+  const [service, setService] = useState<AdditionService | ''>(''), [relation, setRelation] = useState<FreightRelation | ''>('');
+  // Fret maritime export : prix de vente décidé séparément de l'achat, sans origine ni fiscalité présélectionnée.
+  const purchase = editing && editing !== 'add' ? freightPurchaseOf(editing.original) : null;
+  const [origin, setOrigin] = useState<FreightSaleDecision['origin'] | ''>(''), [fiscal, setFiscal] = useState(''), [uncompared, setUncompared] = useState(false);
+  const [contractQuantity, setContractQuantity] = useState(''), [contractUnit, setContractUnit] = useState(''), [contractReference, setContractReference] = useState('');
+  const [contractValidated, setContractValidated] = useState(false), [contractApplicable, setContractApplicable] = useState(false);
+  let comparison: ReturnType<typeof compareToCost> | null = null;
+  if (purchase) { try { const typed = parseCommercialAmount(amount); if (typed !== null) comparison = compareToCost(purchase, typed); } catch { /* saisie en cours */ } }
   const [error, setError] = useState(''), [page, setPage] = useState(0);
   const errorRef = useRef<HTMLParagraphElement>(null), reasonRef = useRef<HTMLTextAreaElement>(null), amountRef = useRef<HTMLInputElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -60,10 +73,12 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
   function open(line: CommercialLine | 'add', nextMode: 'edit' | 'storage' = 'edit') {
     returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setEditing(line); setMode(nextMode); setError(''); setReason('');
-    setSourceReference(''); setScope(''); setApplicable(false); setNotIncluded(false); setReviewError(null);
+    setSourceReference(''); setScope(''); setApplicable(false); setNotIncluded(false); setReviewError(null); setService(''); setRelation('');
     setLabel(line === 'add' ? '' : line.label); setKind(line === 'add' || line.kind === 'source' ? 'additional' : line.kind);
     setAmount(line === 'add' || line.client_amount_xof === null ? '' : String(line.client_amount_xof));
     setBasis(line === 'add' ? 'unknown' : line.amount_basis); setDays(''); setWeightId(''); setTariffKey('');
+    setOrigin(''); setFiscal(line === 'add' ? '' : line.sea_freight_sale?.fiscal_reference ?? ''); setUncompared(false);
+    setContractQuantity(''); setContractUnit(''); setContractReference(''); setContractValidated(false); setContractApplicable(false);
   }
   function apply(removal?: 'remove' | 'restore') {
     if (isLocked || !editing) return;
@@ -84,8 +99,16 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
           if (!notIncluded) { setReviewError('overlap'); notIncludedRef.current?.focus(); throw new Error('Vérifiez les inclusions et les lignes existantes avant cet ajout.'); }
         }
         action = editing === 'add' ? { type: 'add', line_id: id, label, kind, amount: value, basis, reason,
-          addition_review: { schema_version: 1, source_reference: sourceReference.trim(), scope: scope.trim(), applicable: true, not_already_included: true } }
+          addition_review: { schema_version: 1, source_reference: sourceReference.trim(), scope: scope.trim(), applicable: true, not_already_included: true },
+          ...(declaresService && service ? { service_key: service } : {}), ...(declaresService && relation ? { freight_relation: relation } : {}) }
           : { type: 'edit', line_id: id, amount: value, basis, reason };
+        if (action.type === 'edit' && purchase && value !== null) action.sea_freight = {
+          origin: origin as FreightSaleDecision['origin'],
+          ...(uncompared ? { comparison_unavailable: true } : {}),
+          ...(basis !== 'unknown' ? { fiscal_reference: fiscal.trim() } : {}),
+          ...(origin === 'contract' && purchase.contract ? { contract: { override_id: purchase.contract.override_id, quantity: parseCommercialAmount(contractQuantity),
+            unit: contractUnit.trim() || null, reference: contractReference.trim(), validated: contractValidated, applicable: contractApplicable } } : {}),
+        };
       }
       const next = reviseCommercialPreparation(draft, action, { expected_revision: draft.revision, operation_id: crypto.randomUUID(), actor_id: actorId,
         occurred_at: new Date().toISOString(), air: airState, air_case_id: initial.case_id });
@@ -106,12 +129,13 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
             <div><Badge variant="outline">{!line.included ? 'Retirée' : line.status === 'estimated' ? 'Estimation opérateur' : line.status === 'source' ? 'Calcul source' : 'À confirmer'}</Badge></div>
             {line.kind === 'customs_estimate' && <p className="text-xs">Provision opérateur ; aucun taux fiscal validé.</p>}
             {line.reason && <p className="text-xs text-muted-foreground">{line.reason}</p>}
+            {line.freight_relation && <p className="text-xs">Lien avec le fret maritime : {FREIGHT_RELATIONS[line.freight_relation]}</p>}
             {line.addition_review && <details className="text-xs"><summary className="cursor-pointer">Qualification lors de l’ajout</summary>
               <p>Source déclarée : {line.addition_review.source_reference}</p><p>Périmètre déclaré : {line.addition_review.scope}</p>
               <p>Applicabilité et absence de double compte attestées par l’opérateur lors de l’ajout ; aucune vérification automatique du contenu des justificatifs.</p>
             </details>}
           </TableCell>
-          <TableCell>{money(line.supplier?.amount_ht_xof ?? null)}{line.supplier?.status === 'estimated' && <p className="text-xs">Coût estimé</p>}
+          <TableCell>{freightPurchaseOf(line.original) ? <FreightPurchaseSummary purchase={freightPurchaseOf(line.original)!} sale={line.sea_freight_sale}/> : money(line.supplier?.amount_ht_xof ?? null)}{line.supplier?.status === 'estimated' && <p className="text-xs">Coût estimé</p>}
             {line.supplier && <details><summary className="cursor-pointer text-xs">Provenance interne</summary><pre className="max-h-48 max-w-xs overflow-auto whitespace-pre-wrap break-words text-xs">{JSON.stringify(line.supplier.evidence, null, 2)}</pre></details>}
           </TableCell>
           <TableCell>{money(line.client_amount_xof)}<p className="text-xs">{basisLabels[line.amount_basis]}</p></TableCell>
@@ -130,6 +154,11 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
           <fieldset disabled={isLocked} className="space-y-3"><legend className="sr-only">Décision opérateur</legend>
             {editing === 'add' && <><Label htmlFor="commercial-label">Libellé de la rubrique</Label><Input id="commercial-label" maxLength={160} value={label} onChange={e => setLabel(e.target.value)}/>
               <Label htmlFor="commercial-kind">Nature</Label><Select value={kind} onValueChange={v => setKind(v as typeof kind)}><SelectTrigger id="commercial-kind"><SelectValue/></SelectTrigger><SelectContent {...commercialSelectPopup}><SelectItem value="additional">Prestation complémentaire</SelectItem><SelectItem value="customs_estimate">Provision droits et taxes</SelectItem><SelectItem value="storage_estimate">Magasinage estimé</SelectItem></SelectContent></Select></>}
+            {declaresService && <><Label htmlFor={`${reviewId}-service`}>Prestation concernée</Label><Select value={service} onValueChange={v => setService(v as AdditionService)}><SelectTrigger id={`${reviewId}-service`}><SelectValue placeholder="À choisir"/></SelectTrigger><SelectContent {...commercialSelectPopup}>
+              {Object.entries(ADDITION_SERVICES).filter(([key]) => key !== 'SEA_FREIGHT').map(([key, text]) => <SelectItem key={key} value={key}>{text}</SelectItem>)}</SelectContent></Select>
+              <Label htmlFor={`${reviewId}-relation`}>Lien avec le fret maritime</Label><Select value={relation} onValueChange={v => setRelation(v as FreightRelation)}><SelectTrigger id={`${reviewId}-relation`}><SelectValue placeholder="À choisir"/></SelectTrigger><SelectContent {...commercialSelectPopup}>
+              {Object.entries(FREIGHT_RELATIONS).map(([key, text]) => <SelectItem key={key} value={key}>{text}</SelectItem>)}</SelectContent></Select>
+              <p className="text-xs">Le fret maritime a déjà sa ligne : son prix se décide là, pas dans une rubrique ajoutée. Pour une offre groupée qui le comprend, demandez la ventilation, ou laissez le montant vide : la rubrique reste à confirmer.</p></>}
             {mode === 'storage' ? <>
               <Label htmlFor="commercial-weight">Poids documenté du dossier</Label><Select value={weightId} onValueChange={setWeightId}><SelectTrigger id="commercial-weight"><SelectValue placeholder="Choisir une base"/></SelectTrigger><SelectContent {...commercialSelectPopup}>{airState?.facts.filter(f => ['cargo.weight_kg', 'cargo.weight_net_kg', 'cargo.chargeable_weight_kg'].includes(f.fact_key) && f.id).map(f => <SelectItem key={f.id} value={f.id!}>{f.fact_key === 'cargo.weight_kg' ? 'Poids brut' : f.fact_key === 'cargo.weight_net_kg' ? 'Poids net' : 'Poids taxable'} — {f.value_number ?? 'inconnu'} kg</SelectItem>)}</SelectContent></Select>
               <Label htmlFor="commercial-tariff">Tarif de magasinage du catalogue</Label><Select value={tariffKey} onValueChange={setTariffKey}><SelectTrigger id="commercial-tariff"><SelectValue placeholder="Choisir le tarif applicable"/></SelectTrigger><SelectContent {...commercialSelectPopup}>{airState?.catalogue?.payload.entries.filter(e => /^storage_[0-3]$/.test(e.key)).map(e => <SelectItem key={e.key} value={e.key}>{e.value ?? 'inconnu'} {e.unit} — {e.condition}</SelectItem>)}</SelectContent></Select>
@@ -137,7 +166,25 @@ function PreparationEditor({ initial, actorId, airState, isLocked = false, onDra
             </> : <>
               <Label htmlFor="commercial-amount">Montant client en FCFA (vide = à confirmer)</Label><Input ref={amountRef} id="commercial-amount" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)}/>
               <Label htmlFor="commercial-basis">Base du montant client</Label><Select value={basis} onValueChange={v => setBasis(v as CommercialAmountBasis)}><SelectTrigger id="commercial-basis"><SelectValue/></SelectTrigger><SelectContent {...commercialSelectPopup}>{Object.entries(basisLabels).map(([k, text]) => <SelectItem key={k} value={k}>{text}</SelectItem>)}</SelectContent></Select>
-              {editing && editing !== 'add' && editing.supplier?.amount_ht_xof !== null && editing.supplier?.amount_ht_xof !== undefined && <Button type="button" variant="outline" onClick={() => { setAmount(String(editing.supplier!.amount_ht_xof)); setBasis('before_sodatra_vat'); }}>Reprendre explicitement le coût fournisseur</Button>}
+              {purchase && <fieldset className="rounded border p-3 space-y-3"><legend className="text-sm font-medium">Prix de vente du fret maritime</legend>
+                <FreightPurchaseSummary purchase={purchase}/>
+                <Label htmlFor={`${reviewId}-origin`}>Origine du prix de vente</Label><Select value={origin} onValueChange={v => setOrigin(v as typeof origin)}><SelectTrigger id={`${reviewId}-origin`}><SelectValue placeholder="À choisir"/></SelectTrigger><SelectContent {...commercialSelectPopup}>
+                  <SelectItem value="sale_price">Prix de vente décidé</SelectItem><SelectItem value="cost_price">Vente au prix coûtant</SelectItem>{purchase.contract && <SelectItem value="contract">Tarif contractuel du client</SelectItem>}</SelectContent></Select>
+                {comparison && <p role="status" className={`text-sm ${comparison.comparison === 'below' ? 'text-destructive' : ''}`}>{comparison.comparison === 'below' ? 'Vente sous le coût d’achat : bloquée tant qu’un responsable habilité ne peut pas être désigné.'
+                  : comparison.comparison === 'unavailable' ? `Marge non calculable : ${comparison.reason}.`
+                  : `Marge : ${money(comparison.margin_xof)}${comparison.margin_rate === null ? '' : ` (${new Intl.NumberFormat('fr-FR', { style: 'percent', maximumFractionDigits: 2 }).format(comparison.margin_rate)})`}`}</p>}
+                {comparison?.comparison === 'unavailable' && <div className="flex items-start gap-2"><Checkbox id={`${reviewId}-uncompared`} checked={uncompared} onCheckedChange={v => setUncompared(v === true)}/><Label htmlFor={`${reviewId}-uncompared`}>Je retiens ce prix sans que l’application puisse vérifier qu’il couvre l’achat.</Label></div>}
+                {origin === 'contract' && <>
+                  <Label htmlFor={`${reviewId}-contract-ref`}>Référence du contrat</Label><Input id={`${reviewId}-contract-ref`} maxLength={500} value={contractReference} onChange={e => setContractReference(e.target.value)}/>
+                  <Label htmlFor={`${reviewId}-contract-qty`}>Quantité facturée au contrat</Label><Input id={`${reviewId}-contract-qty`} inputMode="decimal" value={contractQuantity} onChange={e => setContractQuantity(e.target.value)}/>
+                  <Label htmlFor={`${reviewId}-contract-unit`}>Unité du contrat</Label><Input id={`${reviewId}-contract-unit`} maxLength={50} value={contractUnit} onChange={e => setContractUnit(e.target.value)}/>
+                  <div className="flex items-start gap-2"><Checkbox id={`${reviewId}-contract-ok`} checked={contractValidated} onCheckedChange={v => setContractValidated(v === true)}/><Label htmlFor={`${reviewId}-contract-ok`}>Ce contrat est validé.</Label></div>
+                  <div className="flex items-start gap-2"><Checkbox id={`${reviewId}-contract-applies`} checked={contractApplicable} onCheckedChange={v => setContractApplicable(v === true)}/><Label htmlFor={`${reviewId}-contract-applies`}>Il s’applique à ce client, ce service, cette route, ce mode, cette unité, cette quantité et cette devise.</Label></div>
+                </>}
+                <p className="text-xs">Le traitement fiscal du fret n’est pas établi. Avec « Base à préciser », le prix est conservé mais reste hors du total confirmé.</p>
+                {basis !== 'unknown' && <><Label htmlFor={`${reviewId}-fiscal`}>Document qui établit le traitement fiscal du fret</Label><Input id={`${reviewId}-fiscal`} maxLength={500} value={fiscal} onChange={e => setFiscal(e.target.value)}/></>}
+              </fieldset>}
+              {!purchase && editing && editing !== 'add' && editing.supplier?.amount_ht_xof !== null && editing.supplier?.amount_ht_xof !== undefined && <Button type="button" variant="outline" onClick={() => { setAmount(String(editing.supplier!.amount_ht_xof)); setBasis('before_sodatra_vat'); }}>Reprendre explicitement le coût fournisseur</Button>}
             </>}
             {editing === 'add' && <fieldset className="rounded border p-3 space-y-3" aria-describedby={`${reviewId}-help`}><legend className="text-sm font-medium">Vérifier le complément</legend>
               <p id={`${reviewId}-help`} className="text-xs text-muted-foreground">Aucun poste n’est obligatoire du seul fait qu’il figure dans une offre de comparaison. Vérifiez les prestations déjà chiffrées, leurs inclusions et leurs réserves. Le montant est le total de cette rubrique en XOF, sans multiplication ni conversion automatique.</p>

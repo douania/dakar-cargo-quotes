@@ -8,15 +8,17 @@ import { CommercialPreparationPanel } from './CommercialPreparationPanel';
 import type { CommercialPreparation } from '@/lib/commercialPreparation';
 import type { AirTariffState } from '../../../supabase/functions/_shared/air-tariff';
 
-interface State {available:boolean;source_version_id:string;source_hash:string;context_hash:string;head_id:string|null;draft:CommercialPreparation;air:AirTariffState;can_write:boolean;case_status:string}
+interface State {available:boolean;source_version_id:string;source_hash:string;context_hash:string;head_id:string|null;draft:CommercialPreparation;air:AirTariffState;can_write:boolean;case_status:string;sea_freight_check?:{current:boolean;message:string|null}|null;decision_check?:{usable:boolean;message:string|null}|null}
 interface Pending {state:State;draft:CommercialPreparation;request:Record<string,unknown>|null}
+/** Refus définitif du serveur : relancer la même opération ne peut plus aboutir, un nouvel enregistrement est une nouvelle décision. */
+const isConflict=(error:unknown)=>(error as {conflict?:boolean}).conflict===true;
 // Keep unsaved edits across in-app navigation; no secrets or source data written to browser storage.
 const pendingByCase=new Map<string,Pending>();
 async function invoke(name:string,body:Record<string,unknown>) {
   const {data,error}=await supabase.functions.invoke(name,{body});
   if(error) {
     const detail=await error.context?.json?.().catch(()=>null);
-    throw new Error(detail?.error?.message ?? 'Enregistrement indisponible. Votre saisie est conservée ; réessayez ou actualisez la base.');
+    throw Object.assign(new Error(detail?.error?.message ?? 'Enregistrement indisponible. Votre saisie est conservée ; réessayez ou actualisez la base.'),{conflict:detail?.error?.code==='CONFLICT_INVALID_STATE'});
   }
   if(!data?.ok)throw new Error(data?.error?.message??'Opération refusée');
   return data.data;
@@ -66,8 +68,8 @@ function CommercialWorkspace({caseId,isLocked,onVersionCreated,refreshToken}:{ca
       if(reread?.head_id!==saved.id)throw new Error('Votre révision est enregistrée, mais une révision plus récente existe. Conservez vos décisions puis actualisez la base.');
       if(!mounted.current||generation!==readGeneration.current)return;
       pendingByCase.delete(caseId);
-      if(mounted.current){setState(reread);setDraft(reread.draft);setEpoch(n=>n+1);request.current=null;setNotice('Décisions enregistrées et relues depuis le serveur. Créez une nouvelle version pour les reprendre dans le devis.');}
-    }catch(e){if(mounted.current)setError((e as Error).message);}
+      if(mounted.current){setState(reread);setDraft(reread.draft);setEpoch(n=>n+1);request.current=null;if(reread.decision_check?.usable!==false)setNotice('Décisions enregistrées et relues depuis le serveur. Créez une nouvelle version pour les reprendre dans le devis.');}
+    }catch(e){if(isConflict(e)){request.current=null;pendingByCase.set(caseId,{state,draft,request:null});}if(mounted.current)setError((e as Error).message);}
     finally{busyRef.current=false;if(mounted.current)setBusy(false);}
   }
   async function version() {
@@ -91,15 +93,19 @@ function CommercialWorkspace({caseId,isLocked,onVersionCreated,refreshToken}:{ca
   }
   const versionMutation=useMutation({mutationKey:['select-quotation-version',caseId],mutationFn:version,
     onSettled:()=>Promise.all([queryClient.invalidateQueries({queryKey:['quotation-versions',caseId]}),queryClient.invalidateQueries({queryKey:['send-quotation-data',caseId]})])});
-  const locked=isLocked||!state?.can_write||!['PRICED_DRAFT','HUMAN_REVIEW','QUOTED_VERSIONED'].includes(state?.case_status??'');
+  const staleFreight=state?.sea_freight_check?.current===false?state.sea_freight_check.message??'Relancez le calcul : l’offre de fret a changé.':null;
+  const refusedDecision=state?.decision_check?.usable===false?state.decision_check.message??'La dernière décision enregistrée n’est pas utilisable : prenez une nouvelle décision.':null;
+  const locked=isLocked||staleFreight!==null||!state?.can_write||!['PRICED_DRAFT','HUMAN_REVIEW','QUOTED_VERSIONED'].includes(state?.case_status??'');
   return <section className="mt-4 space-y-3" aria-label="Préparation commerciale enregistrée">
     {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}{notice&&<p role="status" className="text-sm">{notice}</p>}
+    {staleFreight&&<p role="alert" className="text-sm text-destructive">{staleFreight}</p>}
+    {refusedDecision&&<p role="alert" className="text-sm text-destructive">{refusedDecision}</p>}
     {state?.available&&draft?<>
       <CommercialPreparationPanel key={`${state.source_version_id}:${epoch}:${state.head_id}`} initial={draft} actorId={user?.id??'opérateur'} airState={state.air} isLocked={locked||busy||request.current!==null} persistedRevision={state.draft.revision} onDraftChanged={changed}/>
       <div className="flex flex-wrap gap-2"><Button type="button" disabled={locked||busy||!dirty} onClick={save}>{busy?'Opération en cours…':'Enregistrer les décisions'}</Button>
-        <Button type="button" variant="outline" disabled={locked||busy||dirty||!state.head_id} onClick={()=>versionMutation.mutate()}>Créer la version avec ces décisions</Button>
+        <Button type="button" variant="outline" disabled={locked||busy||dirty||!state.head_id||refusedDecision!==null} onClick={()=>versionMutation.mutate()}>Créer la version avec ces décisions</Button>
         <Button type="button" variant="outline" disabled={busy} onClick={reload}>Relire la base serveur</Button></div>
-      <p className="text-xs text-muted-foreground">{dirty?'Décisions non enregistrées.':state.head_id?'Révision commerciale enregistrée.':'Aucune décision commerciale enregistrée.'} Les achats et justificatifs restent internes. Aucun devis n’est envoyé par ces actions.</p>
+      <p className="text-xs text-muted-foreground">{dirty?'Décisions non enregistrées.':refusedDecision?'Dernières décisions utilisables affichées.':state.head_id?'Révision commerciale enregistrée.':'Aucune décision commerciale enregistrée.'} Les achats et justificatifs restent internes. Aucun devis n’est envoyé par ces actions.</p>
     </>:<p className="text-sm text-muted-foreground">{state?'Créez et sélectionnez d’abord une version source mono-lot depuis le calcul.':'Chargement de la préparation commerciale…'}</p>}
     {!state&&<Button type="button" variant="outline" disabled={busy} onClick={reload}>Réessayer la lecture</Button>}
   </section>;

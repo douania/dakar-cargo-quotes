@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { beforeEach, expect, it } from 'vitest';
 import * as gapScope from '../../supabase/functions/_shared/client-gap-scope';
 import * as policy from '../../supabase/functions/_shared/client-gap-policy';
+import * as facing from '../../supabase/functions/_shared/client-facing-context';
 import * as review from './padGapReview';
 
 type Row=Record<string,unknown>;
@@ -62,6 +63,7 @@ function handler(name:string) {
       if(path.endsWith('/client-gap-scope.ts'))return gapScope;
       if(path.endsWith('/client-gap-policy.ts'))return policy;
       if(path.endsWith('/pad-gap-review.ts'))return review;
+      if(path.endsWith('/client-facing-context.ts'))return facing;
       if(path.endsWith('/language-detection.ts'))return {detectLanguage:()=> 'fr',normalizeTextForLanguageDetection:(s:string)=>s};
       if(path.endsWith('/ai-client.ts')||path.endsWith('/json-parser.ts'))return new Proxy({},{get:()=>()=>{throw Error('AI must not be called');}});
       throw Error(`Unexpected import ${path}`);

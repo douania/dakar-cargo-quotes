@@ -1,18 +1,21 @@
-# État du projet — 26 décembre 2026
+# État du projet — 2 janvier 2027
 
 Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Dernière publication Git :** le commit qui porte cette version du fichier, F10 à
-  F13 (lot 2.2 bis, V5), 26/12. Contre-revue PASS. **Non déployé.** Sa CI se lit sur
-  GitHub ; aucune synchronisation Lovable constatée.
-- **Commit précédent, seul déployé :** `8d4b837` (T1 à T9), CI réussie (exécution
+- **Dernière publication Git :** fret export (achat et vente séparés, B1 à B6), 02/01, par le commit qui
+  contient cette ligne. Contre-revue PASS. CI GitHub : résultat à consigner.
+  **Ni migré, ni déployé, ni en recette.**
+- **Publication précédente :** `76ad1b0`, F10 à F13 (lot 2.2 bis, V5), 26/12.
+  Contre-revue PASS, CI réussie (exécution 51946141793). **Non déployé.**
+- **Seul commit déployé :** `8d4b837` (T1 à T9), CI réussie (exécution
   51624073009) et synchronisation Lovable constatées le 24/12.
 - **Dernier déploiement Cloud :** 24/12, 17:06-17:07 UTC, lot 2.2 bis depuis
   `8d4b837` : `price-service-lines`, `quotation-engine`, `run-pricing`,
   `run-scenario-pricing`, `simulate-fee-lines`. Cinq accusés sur cinq.
-- **Retour arrière, sous GO :** pour F10 à F13, `git revert` de leur commit, push, CI
+- **Retour arrière, sous GO :** dans l'ordre inverse de publication. Fret export : `git revert` de ses commits,
+  push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. Pour F10 à F13, `git revert` de leur commit, push, CI
   verte, rien à redéployer. Pour T1 à T9, `git revert 8d4b837` ensuite, push, CI verte,
   puis redéploiement de ces cinq fonctions.
 - **Limites :** sondes d'accès seulement (OPTIONS 200, POST sans compte 401) et
@@ -28,11 +31,22 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
 - **Lot 2.2 : clos**, publié le 24/12.
 - **Lot 2.2 bis, montants et calculs, niveau 3 : ouvert** par décision de
   l'utilisateur jusqu'à validation de F10 à F13. T1 à T9 publiés et déployés.
-- **F10 à F13, V5 :** corrigés, prouvés par des tests, contre-revue PASS et publiés sur
-  Git le 26/12. **Ni déployés, ni validés en recette :** le défaut existe toujours en
-  ligne.
+- **F10 à F13, V5 :** publiés sur Git, **ni déployés, ni validés en recette :** le défaut
+  existe toujours en ligne.
+- **Fret export, achat et vente séparés, niveau 3 :** contre-revues closes, B1 à B6 fermés. Quatre étapes
+  distinctes : **publication Git** faite le 02/01 ; **migration SQL** B1 (2 fichiers) NOT_RUN ;
+  **déploiement** NOT_RUN ; **recette connectée** NOT_RUN. Aucun GO en cours pour les trois dernières.
 - Sans GO : dégel général, base de données, déploiement, Cloud, tout autre lot, dont
   2.2 ter (F1 à F9).
+
+## Prochaines autorisations, dans l'ordre
+1. Lecture seule du Cloud : schéma, migrations inscrites, droits et versions des fonctions, sans donnée client.
+   Elle fixe l'ordre exact migration et déploiement, et le retour arrière.
+2. Première migration B1, `20261106130000`.
+3. Déploiement des fonctions du fret export et de F10 à F13, nommées une à une.
+4. Seconde migration B1 (règle stricte), `20261106140000`, seulement après ce déploiement.
+5. Recette connectée S05, S06, S07 et S11 sur dossiers fictifs.
+6. Lecture délimitée du dossier pilote Z, puis devis provisoire interne.
 
 ## À trancher
 Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification, sauf mention :
@@ -42,8 +56,8 @@ Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification,
   complémentaire S05, S06, S07 et S11, puis clôture.
 - **Destination d'un lot contraire à une décision de l'opérateur (F10) :** le lot
   reste réservé ; l'écran ne permet pas de saisir une destination par lot.
-- **Prix du fret export :** une fois l'offre partenaire validée, le devis garde le prix
-  du catalogue, pas celui de l'offre (lu le 26/12). Lequel doit faire foi ?
+- **Fret export :** qui peut autoriser une vente sous le coût (bloqué pour tous) ; qui
+  établit la TVA du fret ; migration et déploiement (un GO chacun) ; offre pour deux conteneurs sur un dossier de trois (comparaison dans `run-pricing`) ; prix de vente par lot ; historique transmis à l'IA par `generate-response`.
 - **Dossiers de recette à traiter sous GO distinct :** 10 dossiers
   RECETTE-22BIS-V3, 9 calculs, 9 versions, 8 PDF, 1 scénario et son calcul,
   1 brouillon de demande partenaire. Aucun envoi.
@@ -79,6 +93,9 @@ Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification,
   confirmer qu'il ne contient que des valeurs publiques.
 - Lots 3 et 4 : non autorisés.
 
+À inscrire au backlog, non bloquant : budget du client masqué entre deux citations dont la première ne pose pas
+de question ; « une marge de 3 jours » parfois masquée. Aucune fuite, aucun chantier ouvert.
+
 Autres sujets différés : `docs/DEFERRED_BACKLOG.md`.
 
 ## Contrat de réception
@@ -86,6 +103,7 @@ V1 interne non prononcée. Critères : `docs/CTO_DEVELOPMENT_ROADMAP.md` §2.39 
 amendement §2.39.5, jusqu'à la création de `docs/ACCEPTATION_V1.md`.
 
 ## Modifications locales à préserver
+- `AGENTS.md` : lien vers le plan de référence, contre-revue de gouvernance distincte attendue.
 - `docs/CTO_DEVELOPMENT_ROADMAP.md`, `docs/DEFERRED_BACKLOG.md`,
   `src/lib/quoteScenarios.ts` : non commitées, hors lot.
 - Fichiers non suivis, dont `scripts/railway-exit/`,

@@ -7,6 +7,7 @@ import { requireUser } from "../_shared/auth.ts";
 import { hasPadGapReference, isCurrentGapDraft, isObsoletePadDraft } from "../_shared/pad-gap-review.ts";
 import { callAI, parseAIResponse } from "../_shared/ai-client.ts";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { clientFacingView, type DisclosureReader, type FacingEmail, type FacingView, FACING_EMAIL_COLUMNS, loadDisclosure } from "../_shared/client-facing-context.ts";
 import {
   isRequiredClientGapForCase,
   CLIENT_QUESTION_POLICY_VERSION,
@@ -356,18 +357,25 @@ SODATRA`;
     });
   }
 
-  let emailContext = "";
-  if (relatedEmailId) {
-    const { data: emailRow } = await userClient
-      .from("emails")
-      .select("id, subject, body_text")
-      .eq("id", relatedEmailId)
-      .maybeSingle();
-    if (emailRow) {
-      const bodySnippet = (emailRow.body_text || "").slice(0, 2000);
-      emailContext = `\nEmail source:\nSujet: ${emailRow.subject || "(sans sujet)"}\nCorps:\n${bodySnippet}`;
+  // Brouillon destiné au client : l'IA ne lit que ce que le client a écrit ou reçu (voir client-facing-context).
+  let emailContext = "", view: FacingView;
+  try {
+    const { data: threadRows, error: threadError } = /^[0-9a-f-]{36}$/i.test(caseRow.thread_id ?? "") // « subject:… » n'est pas un fil
+      ? await userClient.from("emails").select(FACING_EMAIL_COLUMNS).eq("thread_ref", caseRow.thread_id).order("sent_at", { ascending: true }) : { data: [], error: null };
+    const thread = (threadRows ?? []) as FacingEmail[];
+    if (relatedEmailId && !thread.some((email) => email.id === relatedEmailId)) {
+      const { data: emailRow, error } = await userClient.from("emails").select(FACING_EMAIL_COLUMNS).eq("id", relatedEmailId).maybeSingle();
+      if (error) throw error;
+      if (emailRow) thread.push(emailRow as FacingEmail);
     }
+    if (threadError) throw threadError;
+    view = clientFacingView(thread, await loadDisclosure(userClient as unknown as DisclosureReader, caseId, thread));
+  } catch (error) {
+    console.error("Client-facing context unavailable:", (error as Error).message);
+    return errorResponse("CLIENT_CONTEXT_UNAVAILABLE", 503);
   }
+  const source = view.messages.find((message) => message.id === relatedEmailId);
+  if (source) emailContext = `\nEmail source:\nSujet: ${source.subject || "(sans sujet)"}\nCorps:\n${source.content.slice(0, 2000)}`;
 
   // ── Load latest intent (non-blocking, enrichment) ──
   let intentContext = "";
@@ -393,7 +401,9 @@ SODATRA`;
     const riskLevel = (intentObj?.["risk_level"] as string | undefined) ?? undefined;
     const replyRecommended = (intentObj?.["reply_recommended"] as boolean | undefined) ?? undefined;
     const rawMissing = intentObj?.["missing_fields"] ?? ed?.["missing_fields"] ?? undefined;
-    const missingStr = rawMissing ? JSON.stringify(rawMissing).slice(0, 1000) : undefined;
+    // Relevés par une IA qui a lu tout le fil : seuls des noms de champs peuvent être transmis, jamais une phrase.
+    const missingNames = (Array.isArray(rawMissing) ? rawMissing : []).filter((name) => typeof name === "string" && /^\p{L}[\p{L}_.-]{0,59}$/u.test(name));
+    const missingStr = missingNames.length ? JSON.stringify(missingNames).slice(0, 1000) : undefined;
 
     if (intentType) {
       intentContext =
@@ -401,7 +411,7 @@ SODATRA`;
         (confidence !== undefined ? `\n- confidence: ${confidence}` : "") +
         (riskLevel ? `\n- risk_level: ${riskLevel}` : "") +
         (replyRecommended !== undefined ? `\n- reply_recommended: ${replyRecommended}` : "") +
-        (missingStr ? `\n- missing_fields: ${missingStr}` : "") +
+        (missingStr ? `\n- missing_fields: ${view.redact(missingStr)}` : "") +
         `\n[/THREAD_INTENT]\n`;
     }
   }

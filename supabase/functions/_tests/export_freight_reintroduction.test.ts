@@ -27,6 +27,12 @@ const analyse = async (s: State) => {
   const result = await orchestrate({ case_id: CASE, serviceClient: client }); s.tables.quote_gaps.forEach(g => g.status ??= 'open'); return result;
 };
 const price = (s: State, allow_provisional = false) => { s.tables.quote_cases[0].status = 'ACK_READY_FOR_PRICING'; return s.invoke('run-pricing', { case_id: CASE, allow_provisional }); };
+/** Règle du 26/12/2026 : l'offre lève le refus, mais ni elle ni le catalogue ne fixe le prix du fret. Il reste visible, à confirmer, hors total. */
+const freightReserved = (s: State, count = 1) => {
+  const lines = s.tables.pricing_runs.at(-1)!.tariff_lines.filter((l: Row) => l.category === 'SEA_FREIGHT');
+  assertEquals(lines.map((l: Row) => [l.amount, l.source.type, l.source.sea_freight.status, l.source.sea_freight.catalogue.amount]), Array(count).fill([null, 'TO_CONFIRM', 'known', 50000]));
+  assertEquals(lines[0].source.sea_freight.amount, 1200);
+};
 const total = async (s: State) => { const r = await price(s); assertEquals(r.status, 200, JSON.stringify(r.body)); return s.tables.pricing_runs.at(-1)!.total_ht; };
 /** Refus avant toute écriture : aucun calcul, aucune demande, statut du dossier inchangé. */
 async function refused(s: State, error: string, provisional = false) {
@@ -131,8 +137,8 @@ Deno.test('B2 V3 — offre maritime valide, seule ou à côté d\'une offre aér
   for (const [air, source_excerpt] of [[false, null], [true, null], [false, 'Ocean freight 20DV: USD 1200, air freight on request']] as Array<[boolean, string | null]>) await fixture(async s => {
     await removedFirst(s); s.tables.external_quote_requests = [{ ...request('facts_validated'), is_selected: true }, ...(air ? [request('closed', 'air_tariff', 'air')] : [])];
     s.tables.external_quote_response_facts = [{ ...reply('validated'), source_excerpt, injected_fact_id: 'offre' }, ...(air ? [reply('rejected', 'cargo.freight_rate_per_kg', 'air')] : [])];
-    scope(s, { add: ['SEA_FREIGHT'], remove: [] }); const n = s.tables.external_quote_requests.length; assertEquals(await total(s), 58000);
-    const r = await analyse(s); assertEquals([r.coveredByPartnerFact, r.requestCreated, openGaps(s), s.tables.external_quote_requests.length], [true, false, [], n]); assertEquals(await total(s), 58000);
+    scope(s, { add: ['SEA_FREIGHT'], remove: [] }); const n = s.tables.external_quote_requests.length; assertEquals(await total(s), 8000); freightReserved(s);
+    const r = await analyse(s); assertEquals([r.coveredByPartnerFact, r.requestCreated, openGaps(s), s.tables.external_quote_requests.length], [true, false, [], n]); assertEquals(await total(s), 8000); freightReserved(s);
   });
 });
 Deno.test('B2 V3 — plusieurs lots : l\'offre d\'un lot ne couvre pas l\'autre', async () => {
@@ -140,7 +146,7 @@ Deno.test('B2 V3 — plusieurs lots : l\'offre d\'un lot ne couvre pas l\'autre'
     dossier(s); s.tables.quote_request_lines = [1, 2].map(i => ({ id: `lot-${i}`, case_id: CASE, line_index: i, line_label: `Lot ${i}`, request_type_hint: 'SEA_FCL_EXPORT', segment_text: `Lot ${i}`, source_excerpt: `Lot ${i}`, meta_json: {},
       extracted_facts_json: [{ key: 'cargo.weight_kg', value: 12000, valueType: 'number' }, { key: 'cargo.containers', value: [{ type: '20DV', quantity: 1 }], valueType: 'json' }] }));
     s.tables.external_quote_requests = lots.map((lot, i) => ({ ...request('facts_validated', 'freight_rate', `req-${i}`), related_lot_index: lot, is_selected: i === 0 })); s.tables.external_quote_response_facts = lots.map((_, i) => ({ ...reply('validated', 'pricing.sea_freight', `req-${i}`), injected_fact_id: `offre-${i}` }));
-    if (!covered) await refused(s, OFFER_REQUIRED); else { assertEquals(await total(s), 116000); assertEquals(s.tables.pricing_runs.at(-1)!.outputs_json.lots.map((lot: Row) => lot.totals.ht), [58000, 58000]); }
+    if (!covered) await refused(s, OFFER_REQUIRED); else { assertEquals(await total(s), 16000); freightReserved(s, 2); assertEquals(s.tables.pricing_runs.at(-1)!.outputs_json.lots.map((lot: Row) => lot.totals.ht), [8000, 8000]); }
     assertEquals((await analyse(s)).coveredByPartnerFact, covered);
   });
 });
@@ -157,10 +163,10 @@ for (const excerpt of AIR_PRICED) {
     });
   });
 }
-Deno.test('B2 V4 — véritable offre maritime qui cite un autre mode : 58 000, avec et sans nouvelle analyse', async () => {
+Deno.test('B2 V4 — véritable offre maritime qui cite un autre mode : chiffrage autorisé, fret à confirmer, avec et sans nouvelle analyse', async () => {
   for (const excerpt of ['Ocean freight 20DV: USD 1200, air freight on request', 'Ocean freight: USD 1,200 per 20DV. Air freight: 2.10 EUR/kg', 'Fret aérien indisponible. Fret maritime : 1 200 USD']) await fixture(async s => {
     await removedFirst(s); s.tables.external_quote_requests = [{ ...request('facts_validated'), is_selected: true }]; s.tables.external_quote_response_facts = [offer(excerpt, 1200)];
-    scope(s, { add: ['SEA_FREIGHT'], remove: [] }); assertEquals(await total(s), 58000, excerpt); const r = await analyse(s); assertEquals([r.coveredByPartnerFact, r.requestCreated, openGaps(s)], [true, false, []]); assertEquals(await total(s), 58000, excerpt);
+    scope(s, { add: ['SEA_FREIGHT'], remove: [] }); assertEquals(await total(s), 8000, excerpt); freightReserved(s); const r = await analyse(s); assertEquals([r.coveredByPartnerFact, r.requestCreated, openGaps(s)], [true, false, []]); assertEquals(await total(s), 8000, excerpt);
   });
 });
 Deno.test('B2 V4 — lecture de l\'offre : montant du fret maritime, d\'un autre mode, indisponible ou ambigu', () => {

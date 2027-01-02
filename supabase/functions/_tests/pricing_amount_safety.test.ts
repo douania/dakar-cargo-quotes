@@ -96,7 +96,7 @@ for (const [kg, expected] of [[25000, 25000], [25400, 26000], [400, 1000]] as co
 }
 Deno.test('T2 — poids inconnu : tarif à la tonne sans montant, jamais facturé pour 1 tonne', async () => fixture(async s => {
   firmExport(s); perTonne(s); s.tables.quote_facts = s.tables.quote_facts.filter(f => f.fact_key !== 'cargo.weight_kg');
-  s.tables.pricing_service_catalogue.push(catalogue('SEA_FREIGHT', 700));
+  s.tables.pricing_service_catalogue.push(catalogue('DOCUMENTATION_BL', 700));
   const { saved, line } = await ok(s);
   assertEquals(line('PORT_CHARGES')?.amount, null); assert(toConfirm(line('PORT_CHARGES'))); assertEquals(line('PORT_CHARGES')?.quantity, null);
   assertEquals(saved.total_ht, 700, 'le forfait connu reste compté');
@@ -160,11 +160,11 @@ Deno.test('T2 — multi-lot : chaque lot est chiffré sur son propre poids', asy
 // ───────────────────────────── T3 : devises ─────────────────────────────
 Deno.test('T3 — 200 USD restent 200 USD, à confirmer, hors du total ; FCFA et CFA valent XOF', async () => {
   for (const alias of ['XOF', 'FCFA', 'CFA']) await fixture(async s => {
-    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000, { currency: alias }), catalogue('SEA_FREIGHT', 200, { currency: 'USD' })];
+    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000, { currency: alias }), catalogue('DOCUMENTATION_BL', 200, { currency: 'USD' })];
     const { saved, line } = await ok(s);
     assertEquals(saved.total_ht, 1000, alias); assertEquals(saved.total_ttc, 1000);
-    assertEquals([line('SEA_FREIGHT')?.amount, line('SEA_FREIGHT')?.currency], [200, 'USD']); assert(toConfirm(line('SEA_FREIGHT')));
-    assertStringIncludes(String(line('SEA_FREIGHT')?.source.note), '200 USD');
+    assertEquals([line('DOCUMENTATION_BL')?.amount, line('DOCUMENTATION_BL')?.currency], [200, 'USD']); assert(toConfirm(line('DOCUMENTATION_BL')));
+    assertStringIncludes(String(line('DOCUMENTATION_BL')?.source.note), '200 USD');
     assertEquals(saved.outputs_json.quoteQualification.level, 'provisional');
   });
 });

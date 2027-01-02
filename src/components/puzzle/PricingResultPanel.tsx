@@ -24,6 +24,8 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, FileText, Loader2, Lock, Info, Package, ShieldCheck, ShieldAlert, AlertTriangle } from 'lucide-react';
 import { DutyBreakdownTable } from './DutyBreakdownTable';
 import { LineProvenanceBadges } from './LineProvenanceBadges';
+import { FreightPurchaseSummary } from '@/components/case/FreightPurchaseSummary';
+import { freightPurchaseOf } from '../../../supabase/functions/_shared/export-freight-price';
 import { format } from 'date-fns';
 import { fr } from 'date-fns/locale';
 import { toast } from 'sonner';
@@ -508,6 +510,7 @@ export function PricingResultPanel({ caseId, latestEstimateAt, isLocked = false,
                                 </span>
                               )}
                               <LineProvenanceBadges canonical={line.canonical} />
+                              {freightPurchaseOf(line) && <FreightPurchaseSummary purchase={freightPurchaseOf(line)!} />}
                             </div>
                           </td>
                                 <td className="p-2 text-right font-medium">
@@ -609,6 +612,7 @@ export function PricingResultPanel({ caseId, latestEstimateAt, isLocked = false,
                                 </span>
                               )}
                               <LineProvenanceBadges canonical={line.canonical} />
+                              {freightPurchaseOf(line) && <FreightPurchaseSummary purchase={freightPurchaseOf(line)!} />}
                             </div>
                           </td>
                           <td className="p-2 text-right font-medium">

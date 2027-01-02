@@ -70,7 +70,7 @@ function money(content: string): number[] {
  * Montant validé par l'opérateur, nombre ou texte : fini, strictement positif et reconnaissable comme un montant.
  * Null sinon. L'extrait source ne remplace jamais un montant validé absent, nul ou contredit par son propre texte.
  */
-function validatedAmounts(value: unknown, wording: unknown): number[] | null {
+export function validatedAmounts(value: unknown, wording: unknown): number[] | null {
   const content = plain(wording).trim(), written = /^[\d .,'’]+$/.test(content) ? numbers(content) : money(content);
   if (written.some((n) => n <= 0)) return null;
   if (value === null || value === undefined) return written.length ? written : null;

@@ -112,6 +112,7 @@ import {
   exportSeaFreightExcluded,
   isExcludedFreightFact,
 } from "../_shared/partner-gap-policy.ts";
+import { assertFreightOfferCurrent, EXPORT_FREIGHT_OFFER_CHANGED, exportFreightLine, FREIGHT_REFUSALS, type FreightCounters, type FreightReader, hasExportFreight, readFreightContract, readFreightOffers, readFreightRevisions, resolveFreightPurchase, SEA_FREIGHT_SERVICE, shareCaseOffer } from "../_shared/export-freight-price.ts";
 // ═══ P1-B2 — consommation des décisions humaines maritimes ═══
 // Toute la doctrine (table close des correspondances, fraîcheur, dédoublonnage,
 // codes de blocage) vit dans le module PUR ci-dessous ; run-pricing ne fait que
@@ -1613,6 +1614,32 @@ Deno.serve(async (req) => {
     }
     const previousStatus = caseData.status;
     const isFinalized = ["SENT", "QUOTED_VERSIONED"].includes(previousStatus);
+    const freightReader = serviceClient as unknown as FreightReader, freightCounters = serviceClient as unknown as FreightCounters;
+    /**
+     * Offre de fret remplacée, retirée ou illisible pendant le calcul : il n'est jamais annoncé réussi.
+     * Appelé avant l'enregistrement, juste après, puis après la dernière écriture. Compensation applicative :
+     * une modification postérieure à la dernière lecture est refusée plus loin, à la décision et à la version.
+     */
+    const exportFreightConflict = async (lines: readonly unknown[], runId: string, writeError?: { message: string; code?: string } | null): Promise<Response | null> => {
+      if (!hasExportFreight(lines)) return null;
+      // B1 (GO utilisateur 02/01/2027) : la garde SQL des compteurs a refusé ce calcul dans sa transaction.
+      const guarded = /EXPORT_FREIGHT_BASIS_CHANGED: (\w+)/.exec(writeError?.message ?? "");
+      try {
+        if (writeError) throw new Error(guarded ? FREIGHT_REFUSALS[guarded[1]] ?? FREIGHT_REFUSALS.OFFER_CHANGED : "Le calcul du fret export n'a pas pu être enregistré. Relancez-le.");
+        await assertFreightOfferCurrent(freightReader, case_id, lines); return null;
+      } catch (error) {
+        const code = writeError && !guarded ? "EXPORT_FREIGHT_RUN_NOT_SAVED" : EXPORT_FREIGHT_OFFER_CHANGED;
+        const reason = error instanceof Error ? error.message : String(error);
+        // Les lignes déjà enregistrées restent pour la trace ; un calcul bloqué ne porte aucun total.
+        const { error: blockError } = await serviceClient.from("pricing_runs").update({ status: "blocked", error_message: code,
+          outputs_json: { pricing_blockers: [code], message: reason }, total_ht: null, total_ttc: null, completed_at: new Date().toISOString(), duration_ms: Date.now() - startTime,
+        }).eq("id", runId).in("status", ["running", "success"]);
+        if (!isFinalized) await rollbackToPreviousStatus(serviceClient, case_id, previousStatus, code.toLowerCase());
+        const message = blockError ? `${reason} Ce calcul n'a pas pu être marqué comme refusé : ne l'utilisez pas.` : reason;
+        return new Response(JSON.stringify({ pricing_blockers: [code], pricing_run_id: runId, message }),
+          { status: writeError && !guarded ? 500 : 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+    };
 
     // GO local médicaments: explicit opt-in only; no canonical fact is changed.
     const customsBasis: CustomsBasisSnapshot | null = body.customs_basis_id !== undefined
@@ -2233,6 +2260,12 @@ Deno.serve(async (req) => {
         );
       }
 
+      // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 26/12/2026) : offres de fret lues une fois, avant tout chiffrage.
+      const lotFreight = lotChecks.some(lc => String(lc.servicePackage || '').trim().toUpperCase().startsWith('EXPORT_'))
+        // B1 (GO utilisateur 02/01/2027) : compteurs lus en premier, puis gardés avec le calcul.
+        ? { basis: await readFreightRevisions(freightCounters, case_id, resolveClientCode(globalFacts || [])), offers: await readFreightOffers(freightReader, case_id), contract: await readFreightContract(freightReader, resolveClientCode(globalFacts || [])), used: new Set<string>() }
+        : null;
+
       // ALL lots pass — transition to PRICING_RUNNING
       if (!isFinalized) {
         await serviceClient.from("quote_cases").update({
@@ -2276,6 +2309,7 @@ Deno.serve(async (req) => {
           run_number: mlRunNumber,
           inputs_json: mlInputsJson,
           facts_snapshot: globalFactsSnapshot,
+          ...(lotFreight ? { freight_basis: lotFreight.basis } : {}),
           status: "running",
           started_at: new Date().toISOString(),
           created_by: userId,
@@ -2597,6 +2631,12 @@ Deno.serve(async (req) => {
 
           // ═══ EXPORT-GUARD: Recalculate totals + sources after P5 enrichment for export lots ═══
           if (isLotExportFlow && taggedLines.length > 0) {
+            // Même règle qu'en mono-lot. Une offre globale n'est ni dupliquée ni répartie entre les lots.
+            for (let i = 0; lotFreight && i < taggedLines.length; i++) {
+              if (taggedLines[i].category !== SEA_FREIGHT_SERVICE) continue;
+              const purchase = shareCaseOffer(await resolveFreightPurchase(lotFreight.offers, lc.lot_index), lotFreight.used);
+              taggedLines[i] = exportFreightLine(taggedLines[i], purchase, lotFreight.contract);
+            }
             const exportClassification = classifyExportTotals(taggedLines);
 
             // Update lotEngineResponse.totals so downstream engine_response is coherent
@@ -2803,6 +2843,9 @@ Deno.serve(async (req) => {
         duration_ms: mlDurationMs,
       };
 
+      const mlFreightConflict = await exportFreightConflict(allTaggedLines, mlRunData.id);
+      if (mlFreightConflict) return mlFreightConflict;
+
       // MULTI-LOT-TERMINAL-1: a run that read per-lot decisions is recorded only if, under the
       // dossier lock, the context and every decision it read are unchanged (complete_lot_pricing,
       // which then runs the existing PAD finalizer). One PAD line per valid decision, no other.
@@ -2841,8 +2884,12 @@ Deno.serve(async (req) => {
             { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
       } else {
-        await serviceClient.from("pricing_runs").update(mlRunResult).eq("id", mlRunData.id);
+        const saved = await serviceClient.from("pricing_runs").update(mlRunResult).eq("id", mlRunData.id);
+        const mlSaveConflict = saved.error && await exportFreightConflict(allTaggedLines, mlRunData.id, saved.error);
+        if (mlSaveConflict) return mlSaveConflict;
       }
+      const mlRecordedConflict = await exportFreightConflict(allTaggedLines, mlRunData.id);
+      if (mlRecordedConflict) return mlRecordedConflict;
 
       // Status transition
       if (!isFinalized) {
@@ -2878,6 +2925,8 @@ Deno.serve(async (req) => {
         });
       }
 
+      const mlFinalConflict = await exportFreightConflict(allTaggedLines, mlRunData.id);
+      if (mlFinalConflict) return mlFinalConflict;
       console.log(`[P3b.1] Multi-lot pricing run ${mlRunNumber} for case ${case_id} completed in ${mlDurationMs}ms — ${lotResults.length} lots, ${allTaggedLines.length} lines`);
 
       return new Response(
@@ -3635,6 +3684,14 @@ Deno.serve(async (req) => {
             corridor: null,
           };
 
+          // STRUCTURAL_PATCH_ALLOWED (GO utilisateur 26/12/2026) : l'achat du fret vient de l'offre validée, lue avant le chiffrage.
+          // B1 (GO utilisateur 02/01/2027) : compteurs lus avant les offres et gardés avec le calcul, avant sa fin.
+          if (effectiveKeys.includes(SEA_FREIGHT_SERVICE)) {
+            const freight_basis = await readFreightRevisions(freightCounters, case_id, resolveClientCode(facts || []));
+            const kept = await serviceClient.from("pricing_runs").update({ freight_basis }).eq("id", pricingRun.id);
+            if (kept.error) throw new Error(`Suivi des offres de fret non enregistré : ${kept.error.message}`);
+          }
+          const freightOffers = effectiveKeys.includes(SEA_FREIGHT_SERVICE) ? await readFreightOffers(freightReader, case_id) : null;
           const pslUrl = `${supabaseUrl}/functions/v1/price-service-lines`;
           const pricing = await requestPackagePricing(pslUrl, authHeader, {
             case_id,
@@ -3675,6 +3732,12 @@ Deno.serve(async (req) => {
             exportLines.push(canonicalizeLine(unavailableServiceLine(missing.service,
               feeLineLabels.get(missing.service) || SERVICE_KEY_LABELS[missing.service] || missing.service, pricing.failure!,
               isInternalFeeServiceKey(missing.service, feeLineCodes) ? INTERNAL_FEE_BLOC : undefined), { origin_layer: 'package_enrichment' }));
+          }
+          // Le catalogue ne fixe plus le prix du fret export : vente à confirmer, achat et écart gardés en interne.
+          if (freightOffers) {
+            const purchase = await resolveFreightPurchase(freightOffers, null);
+            const contract = await readFreightContract(freightReader, resolveClientCode(facts || []));
+            exportLines.forEach((line, i) => { if (line.category === SEA_FREIGHT_SERVICE) exportLines[i] = exportFreightLine(line, purchase, contract); });
           }
           engineResponse.lines = exportLines;
 
@@ -5071,6 +5134,8 @@ ${JSON.stringify(refPayload)}`;
     if (reservedQualification) (outputsJson as { quoteQualification?: unknown }).quoteQualification = reservedQualification;
     const durationMs = Date.now() - startTime;
 
+    const freightConflict = await exportFreightConflict(tariffLines, pricingRun.id);
+    if (freightConflict) return freightConflict;
     // STRUCTURAL_PATCH_ALLOWED (GO Ramzi 2026-10-16): preserve the explicit supplier
     // selection in the immutable result; recheck it before atomic completion.
     const airRows = tariffLines.filter((l: { source?: { air_handling?: unknown } }) => l.source?.air_handling);
@@ -5151,7 +5216,11 @@ ${JSON.stringify(refPayload)}`;
         if (!isFinalized) await rollbackToPreviousStatus(serviceClient,case_id,previousStatus,'customs_basis_context_changed');
         return new Response(JSON.stringify({pricing_blockers:['CUSTOMS_BASIS_CONTEXT_CHANGED'],message:'Les bases ou leurs sources ont changé. Relisez-les avant de recalculer.'}),{status:409,headers:{...corsHeaders,'Content-Type':'application/json'}});
       }
+      const saveConflict = saved.error && await exportFreightConflict(tariffLines, pricingRun.id, saved.error);
+      if (saveConflict) return saveConflict;
     }
+    const recordedConflict = await exportFreightConflict(tariffLines, pricingRun.id);
+    if (recordedConflict) return recordedConflict;
 
     // 14. Transition case to PRICED_DRAFT (skip for finalized cases)
     if (!isFinalized) {
@@ -5200,6 +5269,8 @@ ${JSON.stringify(refPayload)}`;
       });
     }
 
+    const finalConflict = await exportFreightConflict(tariffLines, pricingRun.id);
+    if (finalConflict) return finalConflict;
     console.log(`Pricing run ${runNumber} for case ${case_id} completed in ${durationMs}ms`);
     const partialQualification = (outputsJson as { quoteQualification?: { level?: string } }).quoteQualification;
 

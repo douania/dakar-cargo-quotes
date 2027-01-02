@@ -3,6 +3,7 @@ import {customsBasisSnapshot} from '../_shared/customs-basis.ts';
 import { equivalentHsTaxation } from "../_shared/hs-tax-profile.ts";
 import { assert, assertEquals } from 'https://deno.land/std@0.224.0/assert/mod.ts';
 import { withoutExternalAttempts } from './edge-handler-fixture.ts';
+import { FreightGuards } from './freight-guards-fixture.ts';
 
 // Execute production handlers and renderer against an explicitly synthetic HTTP
 // boundary. No SQL/RLS/runtime/AI correctness is inferred from this fixture.
@@ -44,7 +45,7 @@ export async function pdfText(bytes: Uint8Array): Promise<string> {
   return out.join(' ').replace(/\s+/g, ' ');
 }
 export type State = { customsState?: ReturnType<typeof syntheticCustoms>; rejectCustomsFinish?: boolean; tables: Record<string, Row[]>; calls: string[]; failTable: string | null; failSelect: string | null; failService: boolean; engineCalls: number;
-  airState: Row | null;
+  airState: Row | null; freight: FreightGuards;
   engineResponse: Row | null; engineRequests: Row[]; engineTaxMutation: string | null; serviceMode: string | null;
   invoke: (name: string, body: Row) => Promise<{ status: number; body: Row }> };
 /** Échoue si une fonction a tenté de joindre un hôte externe, même en interceptant l'erreur. */
@@ -79,7 +80,7 @@ async function serveFixture(run: (state: State) => Promise<void>, forbid: (targe
   tables.fee_lines = ['CUSTOMS_DAKAR', 'AGENCY'].map(code => ({ id: code, code, label_fr: `SYNTHETIC ${code}`, is_active: true }));
   tables.fee_rules = tables.fee_lines.map((line, i) => ({ id: line.id, fee_line_id: line.id, is_active: true,
     effective_from: '2026-01-01', direction: 'IMPORT', transport_mode: 'AIR', method: 'FIXED', amount: 300 + i * 100, currency: 'XOF' }));
-  const state: State = { tables, calls: [], failTable: null, failSelect: null, failService: false, engineCalls: 0, engineResponse: null, engineRequests: [], engineTaxMutation: null, serviceMode: null, airState: null,
+  const state: State = { tables, calls: [], failTable: null, failSelect: null, failService: false, engineCalls: 0, engineResponse: null, engineRequests: [], engineTaxMutation: null, serviceMode: null, airState: null, freight: new FreightGuards(tables),
     invoke: async (name, body) => {
       const response = await handlers[name](new Request(`https://fixture.invalid/functions/v1/${name}`, { method: 'POST',
         headers: { Authorization: 'Bearer fixture-token', 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
@@ -91,7 +92,7 @@ async function serveFixture(run: (state: State) => Promise<void>, forbid: (targe
     const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     const body: Row = init?.body ? JSON.parse(String(init.body)) : {};
-    const name = url.pathname.split('/').pop()!; state.calls.push(`${method} ${url.pathname}`);
+    const name = url.pathname.split('/').pop()!; state.calls.push(`${method} ${url.pathname}`); state.freight.read();
     const json = (data: unknown, count = 0, status = 200) => new Response(method === 'HEAD' ? null : JSON.stringify(data), {
       status, headers: { 'Content-Type': 'application/json', 'Content-Range': `0-${Math.max(0, count - 1)}/${count}` },
     });
@@ -150,8 +151,10 @@ async function serveFixture(run: (state: State) => Promise<void>, forbid: (targe
       if (name === 'read_pad_weight_context') return json({ case_id: 'fixture-case', case_status: tables.quote_cases[0].status, context_hash: 'fixture', request_count: tables.quote_request_lines.length,
         heads: [], facts: tables.quote_facts.map(f => ({ key: f.fact_key, text: f.value_text, number: f.value_number, json: f.value_json })), scenario: null, weight_facts: [], weight_reconciliation: null });
       if (name === 'get_next_pricing_run_number') return json(tables.pricing_runs.length + 1);
+      if (name === 'freight_revisions_read') return json(state.freight.read(body.p_client));
       if (name === 'create_canonical_quotation_version') {
         const existing = tables.quotation_versions.find(v=>v.case_id===body.p_case && v.pricing_run_id===body.p_run && !v.commercial_revision_id);
+        const refused=!existing&&state.freight.guardVersion(body.p_run); if(refused) return json(refused,0,409);
         if(existing) return json({version_id:existing.id,version_number:existing.version_number,snapshot:existing.snapshot,idempotent:true,status_after:tables.quote_cases[0].status});
         const id=crypto.randomUUID(),n=tables.quotation_versions.length+1;
         const snapshot={...body.p_snapshot,meta:{...body.p_snapshot.meta,version_id:id,version_number:n}};
@@ -172,6 +175,8 @@ async function serveFixture(run: (state: State) => Promise<void>, forbid: (targe
       return true;
     }));
     if(method==='PATCH'&&name==='pricing_runs'&&body.outputs_json?.customs_basis&&state.rejectCustomsFinish)return json({code:'40001',message:'Synthetic atomic customs context rejection'},0,409);
+    const refusedRun = method === 'PATCH' && name === 'pricing_runs' && rows.map(row => state.freight.guardRun({ ...row, ...body })).find(Boolean);
+    if (refusedRun) return json(refusedRun, 0, 409);
     if (method === 'POST') {
       rows = (Array.isArray(body) ? body : [body]).map(row => ({ id: `fixture-${name}-${tables[name].length}`, created_at: new Date().toISOString(), ...row }));
       tables[name].push(...rows);

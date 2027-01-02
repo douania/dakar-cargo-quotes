@@ -52,8 +52,8 @@ const price = async (s: State, service: string) => {
 // ───────────────────────────── B1 : devise renseignée mais non reconnue ─────────────────────────────
 for (const currency of ['EUR', 'USD', '€', '$', '840', '   ', '', 'XOF/USD', 'XOFUSD', 'N/A']) {
   Deno.test(`B1 — 200 « ${currency} » restent en réserve avec leur devise d'origine, jamais 200 XOF`, async () => fixture(async s => {
-    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('SEA_FREIGHT', 200, { currency })];
-    const { saved, line } = await ok(s), freight = line('SEA_FREIGHT');
+    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('DOCUMENTATION_BL', 200, { currency })];
+    const { saved, line } = await ok(s), freight = line('DOCUMENTATION_BL');
     assertEquals([saved.total_ht, saved.total_ttc], [1000, 1000]);
     assertEquals([freight?.amount, freight?.currency], [200, currency]); assert(toConfirm(freight));
     assertEquals(freight?.source.reserve_code, 'FOREIGN_CURRENCY_NOT_CONVERTED');
@@ -61,8 +61,8 @@ for (const currency of ['EUR', 'USD', '€', '$', '840', '   ', '', 'XOF/USD', '
 }
 Deno.test('B1 — alias légitimes et contrat historique sans devise restent en francs CFA', async () => {
   for (const currency of ['XOF', 'FCFA', 'CFA', ' xof ', 'F CFA', 'F.CFA', null]) await fixture(async s => {
-    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('SEA_FREIGHT', 200, { currency })];
-    const { saved, line } = await ok(s); assertEquals(saved.total_ht, 1200, String(currency)); assert(!toConfirm(line('SEA_FREIGHT')));
+    firmExport(s); s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('DOCUMENTATION_BL', 200, { currency })];
+    const { saved, line } = await ok(s); assertEquals(saved.total_ht, 1200, String(currency)); assert(!toConfirm(line('DOCUMENTATION_BL')));
   });
 });
 Deno.test('B1 — ligne du moteur : devise inconnue réservée, ligne interne sans devise conservée', async () => {
@@ -102,7 +102,7 @@ for (const [rate_currency, firm] of [['XOF', true], [null, true], ['  ', false],
 
 // ───────────────────────────── B2 : unité du tarif et quantité ─────────────────────────────
 const unitRate = (s: State, unit_type: string | null, base_price = 1000, pricing_mode = 'UNIT_RATE') => {
-  s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', base_price, { pricing_mode, unit_type }), catalogue('SEA_FREIGHT', 700)];
+  s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', base_price, { pricing_mode, unit_type }), catalogue('DOCUMENTATION_BL', 700)];
 };
 for (const unit of ['tonne', 'TONNE', 't', 'per_tonne', 'FCFA/TONNE']) Deno.test(`B2 — quantité en tonnes et tarif « ${unit} » : 25 000`, async () => fixture(async s => {
   firmExport(s); quantityRule(s, 'TONNE', 'tonne'); unitRate(s, unit); const { saved, line } = await ok(s);
@@ -209,7 +209,7 @@ Deno.test('B3 — témoins : vrai zéro, réserve légitime et ligne non applica
 }));
 Deno.test('B3 — export et multi-lot appliquent le même contrat', async () => {
   for (const prepare of [firmExport, twoLots]) await fixture(async s => {
-    prepare(s); if (prepare === firmExport) s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('SEA_FREIGHT', 700)];
+    prepare(s); if (prepare === firmExport) s.tables.pricing_service_catalogue = [catalogue('PORT_CHARGES', 1000), catalogue('DOCUMENTATION_BL', 700)];
     await degraded(s, (_b, lines) => lines.forEach(l => { keep(l, 'id'); l.rate = 123; }), async () => {
       const failed = await invokeRun(s); assert(failed.status >= 400 || failed.body.success === false, JSON.stringify(failed.body));
       assert(s.tables.pricing_runs.every(r => r.status !== 'success'));
@@ -334,7 +334,7 @@ for (const [name, change] of refused) Deno.test(`B3 — montant positif avec ${n
   });
 });
 Deno.test('B3 — vrai zéro, réserve et forfait : préservés, sans quantité inventée', async () => {
-  for (const [prepare, category] of [[perTonneExport, 'SEA_FREIGHT'], [firmAir, 'TRUCKING'], [twoLots, 'AIR_HANDLING']] as const) {
+  for (const [prepare, category] of [[perTonneExport, 'DOCUMENTATION_BL'], [firmAir, 'TRUCKING'], [twoLots, 'AIR_HANDLING']] as const) {
     for (const quantity_used of [null, 0]) for (const change of [{ rate: 0 }, { rate: null, source: 'TO_CONFIRM' }]) await fixture(async s => {
       prepare(s); const full = (await ok(s)).saved, amount = full.tariff_lines.find((l: Row) => l.category === category).amount;
       s.tables.quote_cases[0].status = 'ACK_READY_FOR_PRICING';

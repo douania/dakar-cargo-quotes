@@ -457,6 +457,13 @@ afterEach(() => {
 });
 
 describe('QuotationVersionCard <-> SendQuotationPanel selection sync', () => {
+  it('garde une version refusée ou remplacée lisible, sans permettre de la sélectionner', async () => {
+    seedTwoVersions('case-a'); db.quotation_versions.find(row => row.id === 'case-a-v2')!.status = 'superseded';
+    const pair = renderPair('case-a');
+    expect(await pair.card().findByText('Version v2')).toBeVisible();
+    expect(pair.card().getByText('Remplacée')).toBeVisible();
+    expect(pair.card().queryByRole('button', { name: 'Sélectionner' })).not.toBeInTheDocument();
+  });
   it('qualifies a partial selected version in both the panel and manual-send confirmation', async () => {
     seedTwoVersions('case-a'); seedDraft('case-a-v1', {});
     const selected = db.quotation_versions.find(row => row.id === 'case-a-v1')!;

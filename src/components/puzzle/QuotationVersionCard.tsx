@@ -492,7 +492,7 @@ function QuotationVersionCardInner({ caseId, isLocked = false, refreshToken, onR
                     </div>
 
                     <div className="flex flex-col gap-2">
-                      {!version.is_selected && !isLocked && (
+                      {!version.is_selected && version.status !== 'superseded' && !isLocked && (
                         <Button
                           variant="outline"
                           size="sm"

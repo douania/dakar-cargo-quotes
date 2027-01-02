@@ -19,6 +19,9 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { callAI, parseAIResponse } from "../_shared/ai-client.ts";
 import { corsHeaders } from "../_shared/cors.ts";
 import { extractAndParseJSON } from "../_shared/json-parser.ts";
+import { clientFacingView, type DisclosureReader, type FacingEmail, FACING_EMAIL_COLUMNS, loadDisclosure } from "../_shared/client-facing-context.ts";
+
+interface ExistingFact { fact_key: string; value_text: string | null; value_number: number | null; confidence: number; source_type: string | null; source_email_id: string | null; source_attachment_id: string | null }
 
 interface DetectedAmbiguity {
   type: 'temporary_import' | 'multi_destination' | 'unclear_incoterm' | 'service_scope' | 'cargo_detail' | 'timing';
@@ -44,6 +47,8 @@ interface QualifyMinimalResult {
     body_en: string;
   };
   completeness_score: number;
+  /** Parties du fil non transmises à l'IA, sans identité ni montant. */
+  context_limits?: string[];
   can_proceed: false; // CTO: Pricing is NEVER allowed in Phase 8.8
 }
 
@@ -171,14 +176,14 @@ serve(async (req) => {
     // Récupérer les emails du thread (LECTURE SEULE)
     const isSyntheticRef = thread_id.startsWith('subject:');
 
-    let emails: Array<{id: string; subject: string | null; body_text: string | null; from_address: string; to_addresses: string[]; sent_at: string | null; received_at: string | null}> = [];
+    let emails: FacingEmail[] = [];
 
     if (isSyntheticRef) {
       // Synthetic ref: thread_ref is UUID-typed, cannot query with string
       const subjectSearch = thread_id.replace(/^subject:/, '');
       const { data, error: emailsError } = await supabase
         .from('emails')
-        .select('id, subject, body_text, from_address, to_addresses, sent_at, received_at')
+        .select(FACING_EMAIL_COLUMNS)
         .ilike('subject', subjectSearch)
         .order('sent_at', { ascending: true })
         .limit(5);
@@ -192,7 +197,7 @@ serve(async (req) => {
       // UUID ref: query by thread_ref
       const { data, error: emailsError } = await supabase
         .from('emails')
-        .select('id, subject, body_text, from_address, to_addresses, sent_at, received_at')
+        .select(FACING_EMAIL_COLUMNS)
         .eq('thread_ref', thread_id)
         .order('sent_at', { ascending: true });
 
@@ -206,7 +211,7 @@ serve(async (req) => {
       if (emails.length === 0) {
         const { data: singleEmail, error: singleError } = await supabase
           .from('emails')
-          .select('id, subject, body_text, from_address, to_addresses, sent_at, received_at')
+          .select(FACING_EMAIL_COLUMNS)
           .eq('id', thread_id)
           .single();
 
@@ -217,14 +222,16 @@ serve(async (req) => {
     }
 
     // Récupérer le quote_case (LECTURE SEULE) — thread_id est de type text, pas de risque UUID
-    const { data: quoteCase } = await supabase
+    const { data: quoteCase, error: caseError } = await supabase
       .from('quote_cases')
       .select('id, status')
       .eq('thread_id', thread_id)
       .maybeSingle();
 
+    if (caseError) throw new Error('Confidentialité non vérifiable : dossier illisible.');
+
     let existingGaps: Array<{ gap_key: string; question_fr: string | null; gap_category: string }> = [];
-    let existingFacts: Array<{ fact_key: string; value_text: string | null; value_number: number | null; confidence: number }> = [];
+    let existingFacts: ExistingFact[] = [];
     
     if (quoteCase?.id) {
       const [gapsResult, factsResult] = await Promise.all([
@@ -236,7 +243,7 @@ serve(async (req) => {
           .eq('is_blocking', true),
         supabase
           .from('quote_facts')
-          .select('fact_key, value_text, value_number, confidence')
+          .select('fact_key, value_text, value_number, confidence, source_type, source_email_id, source_attachment_id')
           .eq('case_id', quoteCase.id)
           .eq('is_current', true),
       ]);
@@ -246,35 +253,33 @@ serve(async (req) => {
     }
 
     // Construire le contexte pour l'IA
-    const emailContext = emails.map(e => {
-      // Décoder le body_text si en base64
-      let bodyText = e.body_text || '';
-      try {
-        if (bodyText && /^[A-Za-z0-9+/=]+$/.test(bodyText.replace(/\s/g, ''))) {
-          const decoded = atob(bodyText);
-          if (decoded.length > 0 && !decoded.includes('\ufffd')) {
-            bodyText = decoded;
-          }
-        }
-      } catch {
-        // Garder le texte original si décodage échoue
-      }
-      
-      return `
---- Email de: ${e.from_address} ---
-Date: ${e.sent_at || e.received_at}
-Sujet: ${e.subject || '(sans sujet)'}
+    // Cette IA écrit au client : elle ne lit que ce que le client a écrit ou reçu (voir client-facing-context).
+    const view = clientFacingView(emails, await loadDisclosure(supabase as unknown as DisclosureReader, quoteCase?.id ?? null, emails));
+    const attachmentIds = [...new Set(existingFacts.map(f => f.source_attachment_id).filter((id): id is string => !!id))];
+    const attachmentEmails = new Map<string, string | null>();
+    if (attachmentIds.length) {
+      const { data, error } = await supabase.from('email_attachments').select('id, email_id').in('id', attachmentIds);
+      if (error) throw new Error('Confidentialité non vérifiable : pièces jointes illisibles.');
+      for (const attachment of data ?? []) attachmentEmails.set(attachment.id, attachment.email_id);
+    }
+    existingGaps = existingGaps.map(g => ({ ...g, question_fr: g.question_fr && view.redact(g.question_fr) }));
+    const emailContext = view.messages.map(m => `
+--- Email de: ${m.from} ---
+Date: ${m.date}
+Sujet: ${m.subject || '(sans sujet)'}
 Contenu:
-${bodyText}
----`;
-    }).join('\n\n');
+${m.content}
+---`).join('\n\n') + (view.limits.length ? '\n\nNote : une partie du fil n\'est pas transmise. Ne la mentionne pas et ne suppose rien de son contenu.' : '');
 
     const gapsContext = existingGaps.length > 0 
       ? `\n\nLacunes déjà identifiées:\n${existingGaps.map(g => `- ${g.gap_category}: ${g.question_fr || g.gap_key}`).join('\n')}`
       : '';
 
+    // Achats, partenaires et échanges internes : l'IA sait seulement que l'information existe, pour ne pas la redemander.
+    const shownValue = (f: ExistingFact) => view.disclosable(f, f.source_attachment_id ? attachmentEmails.get(f.source_attachment_id) : null)
+      ? view.redact(String(f.value_text || f.value_number)) : 'renseigné en interne, valeur non communiquée';
     const factsContext = existingFacts.length > 0
-      ? `\n\nFaits déjà extraits et confirmés (NE PAS re-questionner) :\n${existingFacts.map(f => `- ${f.fact_key}: ${f.value_text || f.value_number} (confiance: ${f.confidence})`).join('\n')}`
+      ? `\n\nFaits déjà extraits et confirmés (NE PAS re-questionner) :\n${existingFacts.map(f => `- ${f.fact_key}: ${shownValue(f)} (confiance: ${f.confidence})`).join('\n')}`
       : '';
 
     // Appel IA
@@ -309,8 +314,8 @@ ${bodyText}
           priority: 'high' as const,
         })),
         clarification_draft: {
-          subject_fr: `Re: ${emails[0]?.subject || 'Demande de cotation'} - Demande de précisions`,
-          subject_en: `Re: ${emails[0]?.subject || 'Quotation request'} - Request for clarification`,
+          subject_fr: `Re: ${view.messages[0]?.subject || 'Demande de cotation'} - Demande de précisions`,
+          subject_en: `Re: ${view.messages[0]?.subject || 'Quotation request'} - Request for clarification`,
           body_fr: `Bonjour,
 
 Merci pour votre demande de cotation. Afin de vous fournir une offre précise, nous aurions besoin des précisions suivantes :
@@ -339,6 +344,7 @@ SODATRA Team`,
 
     // CTO RULE: Force can_proceed to false - Phase 8.8 is qualification only, NOT pricing
     result.can_proceed = false;
+    result.context_limits = view.limits;
 
     // V4.2.3b: Filter medium-priority questions from clarification draft
     const blockingQuestions = (result.questions || []).filter(

@@ -1,6 +1,8 @@
 /** Pure model shared by the server and editor; no source or tariff writes. */
 import { isToConfirmLine } from './quotation-line-status.ts';
 import { resolveAirTariff, type AirTariffState } from './air-tariff.ts';
+import { additionRefusal, type AdditionService, type FreightRelation, isAdditionService, readAddition } from './freight-addition.ts';
+import { decideFreightSale, freightPurchaseOf, isComparableCost, isLegacyExportFreight, type FreightSale, type FreightSaleDecision } from './export-freight-price.ts';
 
 type Row = Record<string, unknown>;
 export type CommercialAmountBasis = 'before_sodatra_vat' | 'taxes_included' | 'unknown';
@@ -25,10 +27,16 @@ export interface CommercialLine {
   status: 'source' | 'estimated' | 'to_confirm';
   reason: string;
   addition_review?: CommercialAdditionReview;
+  /** Nature déclarée d'une rubrique ajoutée ; obligatoire à côté d'une ligne de fret export. Interne. */
+  service_key?: AdditionService;
+  /** Lien déclaré par l'opérateur, ou établi par la lecture du libellé et du périmètre. Interne ; toujours relu avec eux. */
+  freight_relation?: FreightRelation;
+  /** Fret maritime export : origine du prix de vente, coût comparé et marge. Interne. */
+  sea_freight_sale?: FreightSale;
 }
 export type CommercialAction =
-  | { type: 'edit'; line_id: string; amount: number | null; basis: CommercialAmountBasis; reason: string }
-  | { type: 'add'; line_id: string; label: string; kind: Exclude<CommercialKind, 'source'>; amount: number | null; basis: CommercialAmountBasis; reason: string; addition_review?: CommercialAdditionReview }
+  | { type: 'edit'; line_id: string; amount: number | null; basis: CommercialAmountBasis; reason: string; sea_freight?: FreightSaleDecision }
+  | { type: 'add'; line_id: string; label: string; kind: Exclude<CommercialKind, 'source'>; amount: number | null; basis: CommercialAmountBasis; reason: string; addition_review?: CommercialAdditionReview; service_key?: AdditionService; freight_relation?: FreightRelation }
   | { type: 'remove' | 'restore'; line_id: string; reason: string }
   | { type: 'storage'; line_id: string; tariff_key: string; weight_fact_id: string; billable_days: number | null; reason: string };
 export interface CommercialEvent {
@@ -55,6 +63,20 @@ const amount = (n: unknown): number | null => validAmount(n) ? n : null;
 const bases: CommercialAmountBasis[] = ['before_sodatra_vat', 'taxes_included', 'unknown'];
 const kinds: CommercialKind[] = ['source', 'additional', 'customs_estimate', 'storage_estimate'];
 const copy = <T,>(v: T): T => structuredClone(v);
+/** Le devis porte-t-il une ligne de fret maritime export, retenue ou retirée ? */
+export const hasFreightSaleLine = (draft: CommercialPreparation): boolean => draft.lines.some(l => freightPurchaseOf(l.original) || isLegacyExportFreight(l.original));
+
+/** Rubrique ajoutée telle que la règle du fret la lit, qu'elle vienne d'une action ou d'une révision déjà enregistrée. */
+const asAddition = (line: Pick<CommercialLine, 'label' | 'kind' | 'service_key' | 'freight_relation' | 'addition_review'>) =>
+  ({ label: line.label, kind: line.kind, service_key: line.service_key, freight_relation: line.freight_relation, scope: line.addition_review?.scope });
+/** Dernier contrôle avant un devis : aucune rubrique retenue et chiffrée ne peut contenir le fret, quelle que soit son ancienneté. */
+export function assertAdditionsDistinctFromFreight(draft: CommercialPreparation): void {
+  if (!hasFreightSaleLine(draft)) return;
+  for (const line of draft.lines) {
+    const refusal = line.kind !== 'source' && line.included ? additionRefusal(asAddition(line), line.client_amount_xof) : null;
+    if (refusal) throw new Error(`« ${line.label} » : ${refusal} Retirez cette rubrique ou son montant avant de créer une version.`);
+  }
+}
 
 /** Optional only for compatibility with saved/older actions. A supplied review must be complete. */
 export function validateCommercialAdditionReview(value: unknown): asserts value is CommercialAdditionReview {
@@ -84,10 +106,13 @@ export function prepareCommercialQuote(caseId: string, versionId: string, snapsh
     const currencyIsXof = typeof sourceCurrency === 'string' && ['XOF','FCFA','CFA'].includes(sourceCurrency.trim().toUpperCase());
     const airAmount = currencyIsXof ? amount(air.supplier_known_ht_xof) : null;
     const known = currencyIsXof && !isToConfirmLine(sourceLine) ? amount(sourceLine.amount) : null;
+    // Fret export : l'achat vient de l'offre. Il ne remplit une colonne en francs CFA que s'il est un total dans cette devise.
+    const freight = freightPurchaseOf(sourceLine), freightCost = freight && isComparableCost(freight) ? freight.amount : null;
     return {
       id: `source:${index}`, label: String(sourceLine.label ?? sourceLine.description ?? sourceLine.category ?? `Prestation ${index + 1}`),
       kind: 'source', included: true, original: copy(sourceLine),
-      supplier: Object.keys(air).length ? { amount_ht_xof: airAmount, status: airAmount === null ? 'unknown' : 'known', evidence: copy(air) } : null,
+      supplier: Object.keys(air).length ? { amount_ht_xof: airAmount, status: airAmount === null ? 'unknown' : 'known', evidence: copy(air) }
+        : freight ? { amount_ht_xof: freightCost, status: freightCost === null ? 'unknown' : 'known', evidence: copy(freight) } : null,
       client_amount_xof: known, amount_basis: 'unknown', status: known === null ? 'to_confirm' : 'source',
       reason: currencyIsXof ? '' : `Devise source ${typeof sourceCurrency === 'string' ? sourceCurrency : 'non attestée'} : montant XOF à renseigner explicitement, sans conversion automatique.`,
     };
@@ -102,9 +127,10 @@ function sourceAuditReference(draft: CommercialPreparation, before: CommercialLi
   const match = /^source:(0|[1-9]\d*)$/.exec(after.id);
   const index = match ? Number(match[1]) : -1;
   const source = Array.isArray(draft.source_snapshot.raw_lines) ? draft.source_snapshot.raw_lines[index] : undefined;
+  const proofs = row(row(source).source), proof = proofs.air_handling ?? proofs.sea_freight;
   if (!source || !before || !Number.isSafeInteger(index) || ![before, after].every(line =>
     line.kind === 'source' && line.id === after.id && JSON.stringify(line.original) === JSON.stringify(source) &&
-    (!line.supplier || JSON.stringify(line.supplier.evidence) === JSON.stringify(row(row(source).source).air_handling)))) return undefined;
+    (!line.supplier || JSON.stringify(line.supplier.evidence) === JSON.stringify(proof)))) return undefined;
   return { version_id: draft.source_version_id, line_index: index };
 }
 function referencedAuditLine(line: CommercialLine): CommercialLine {
@@ -132,17 +158,34 @@ export function reviseCommercialPreparation(
     if (line || next.lines.length >= 100 || action.line_id.startsWith('source:')) throw new Error('Ajout de ligne invalide');
     if (!action.label.trim() || action.label.length > 160 || !kinds.includes(action.kind) || action.kind === ('source' as CommercialKind)) throw new Error('Libellé ou nature invalide');
     if (action.addition_review !== undefined) validateCommercialAdditionReview(action.addition_review);
+    if (action.service_key !== undefined && !isAdditionService(action.service_key)) throw new Error('Choisissez la prestation concernée dans la liste');
+    const besideFreight = hasFreightSaleLine(next) ? asAddition(action) : null, refusal = besideFreight && additionRefusal(besideFreight, action.amount);
+    if (refusal) throw new Error(refusal);
     line = { id: action.line_id, label: action.label.trim(), kind: action.kind, included: true, original: null, supplier: null,
       client_amount_xof: null, amount_basis: 'unknown', status: 'to_confirm', reason: action.reason.trim(),
-      ...(action.addition_review !== undefined ? { addition_review: copy(action.addition_review) } : {}) };
+      ...(action.addition_review !== undefined ? { addition_review: copy(action.addition_review) } : {}),
+      ...(action.service_key !== undefined ? { service_key: action.service_key } : {}),
+      ...(besideFreight ? { freight_relation: readAddition(besideFreight).relation } : {}) };
     next.lines.push(line);
   } else if (!line) throw new Error('Ligne absente de la préparation');
   if (!line) throw new Error('Ligne requise');
+  // Le lien avec le fret est relu à chaque montant posé et à chaque rétablissement, pas seulement à l'ajout.
+  if ((action.type === 'edit' || action.type === 'restore') && line.kind !== 'source' && hasFreightSaleLine(next)) {
+    const refusal = additionRefusal(asAddition(line), action.type === 'edit' ? action.amount : line.client_amount_xof);
+    if (refusal) throw new Error(refusal);
+  }
   if (action.type === 'add' || action.type === 'edit') {
     if (action.amount !== null && !validAmount(action.amount)) throw new Error('Montant positif ou zéro explicite requis ; vide reste inconnu');
-    if (!bases.includes(action.basis) || (action.amount !== null && action.basis === 'unknown')) throw new Error('Base du montant client à choisir');
+    const purchase = action.type === 'edit' ? freightPurchaseOf(line.original) : null;
+    if (action.type === 'edit' && !purchase && action.sea_freight !== undefined) throw new Error('Origine du prix de vente réservée à la ligne de fret maritime export');
+    // Le fret export peut garder une base « à préciser » : le prix est retenu, mais reste hors du total confirmé.
+    if (!bases.includes(action.basis) || (action.amount !== null && action.basis === 'unknown' && !purchase)) throw new Error('Base du montant client à choisir');
+    if (action.type === 'edit' && purchase) {
+      delete line.sea_freight_sale;
+      if (action.amount !== null) line.sea_freight_sale = decideFreightSale(purchase, action.amount, action.basis, action.sea_freight);
+    }
     line.client_amount_xof = action.amount;
-    line.amount_basis = action.basis;
+    line.amount_basis = purchase && action.amount === null ? 'unknown' : action.basis;
     line.status = action.amount === null ? 'to_confirm' : 'estimated';
   } else if (action.type === 'remove' || action.type === 'restore') {
     line.included = action.type === 'restore';

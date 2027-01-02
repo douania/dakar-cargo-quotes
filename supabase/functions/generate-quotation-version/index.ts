@@ -22,7 +22,8 @@ import { readOperatorBasis, type OperatorQuotationBasis } from "../_shared/opera
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { handleCors } from "../_shared/cors.ts";
 import { requireUser } from "../_shared/auth.ts";
-import { generateCommercialVersion } from "../_shared/commercial-service.ts";
+import { assertReplayable, freightGuardMessage, generateCommercialVersion } from "../_shared/commercial-service.ts";
+import { assertFreightOfferCurrent, assertFreightRevisionsCurrent, exportLotsOf, type FreightCounters, type FreightReader, hasExportFreight, withoutFreightPurchase } from "../_shared/export-freight-price.ts";
 import {
   getCorrelationId,
   respondOk,
@@ -266,10 +267,22 @@ Deno.serve(async (req) => {
       return await fail(serviceClient, "FORBIDDEN_OWNER", "Pricing run does not belong to this case", correlationId, t0, userId, { case_id, pricing_run_id: pricingRun.id });
     }
 
+    // Fret export : l'offre doit être celle du calcul, y compris à toute relance. La garde SQL le vérifie de nouveau dans la transaction de création.
+    const freightLots = exportLotsOf(pricingRun.inputs_json);
+    const hasFreight = hasExportFreight(pricingRun.tariff_lines, freightLots);
+    const checkFreightOffer = async () => {
+      await assertFreightOfferCurrent(serviceClient as unknown as FreightReader, case_id, pricingRun.tariff_lines, freightLots);
+      await assertFreightRevisionsCurrent(serviceClient as unknown as FreightCounters, case_id, pricingRun.freight_basis);
+    };
+    const refuseFreight = (error: unknown, meta: Record<string, unknown> = {}) => {
+      const e = error as Error & { status?: number };
+      return fail(serviceClient, e.status === 409 ? "CONFLICT_INVALID_STATE" : "UPSTREAM_DB_ERROR", e.message, correlationId, t0, userId, { case_id, pricing_run_id: pricingRun.id, ...meta });
+    };
+
     // Lookup ANY version for (case_id, pricing_run_id), selected or not
     const { data: existingVersion } = await serviceClient
       .from("quotation_versions")
-      .select("id, version_number, snapshot, is_selected")
+      .select("id, version_number, snapshot, is_selected, status")
       .eq("case_id", case_id)
       .eq("pricing_run_id", pricingRun.id)
       .is("commercial_revision_id", null)
@@ -278,6 +291,9 @@ Deno.serve(async (req) => {
       .limit(1)
       .maybeSingle();
 
+    if (existingVersion && hasFreight) {
+      try { await assertReplayable(existingVersion, checkFreightOffer); } catch (error) { return await refuseFreight(error, { version_id: existingVersion.id }); }
+    }
     if (existingVersion) {
       const snap = existingVersion.snapshot as VersionSnapshot | null;
 
@@ -316,6 +332,10 @@ Deno.serve(async (req) => {
         },
         correlationId,
       );
+    }
+
+    if (hasFreight) {
+      try { await checkFreightOffer(); } catch (error) { return await refuseFreight(error); }
     }
 
     // ── Build snapshot ───────────────────────────────────
@@ -373,7 +393,8 @@ Deno.serve(async (req) => {
           ...normalizeLinePricing(line),
           currency: line.currency || "XOF",
           // Lot 4-A-ter: preserve metadata so PDF drawLine() can detect TO_CONFIRM/reserve lines
-          source: line.source ?? null,
+          // L'achat du fret reste dans raw_lines (preuve interne), jamais dans les lignes de la version.
+          source: withoutFreightPurchase(line.source ?? null),
           type: line.type ?? null,
           category: line.category ?? null,
           label: line.label ?? null,
@@ -435,7 +456,7 @@ Deno.serve(async (req) => {
           // P0-E: même normalisation prix que les lignes mono-lot
           ...normalizeLinePricing(l),
           currency: l.currency || 'XOF',
-          source: l.source ?? null,
+          source: withoutFreightPurchase(l.source ?? null),
           type: l.type ?? null,
           category: l.category ?? null,
           label: l.label ?? null,
@@ -485,7 +506,15 @@ Deno.serve(async (req) => {
     });
     if (insertError || !stored) {
       const code = ['40001','PT409'].includes(insertError?.code ?? '') ? 'CONFLICT_INVALID_STATE' : insertError?.code === '42501' ? 'FORBIDDEN_OWNER' : 'UPSTREAM_DB_ERROR';
-      return await fail(serviceClient, code, insertError?.message ?? 'Failed to create version', correlationId, t0, userId, { case_id });
+      return await fail(serviceClient, code, freightGuardMessage(insertError?.message) ?? insertError?.message ?? 'Failed to create version', correlationId, t0, userId, { case_id });
+    }
+    // Version trouvée par la fonction SQL (création concurrente) : mêmes règles que toute version déjà créée.
+    if (hasFreight && stored.idempotent) {
+      try {
+        const { data: concurrent, error } = await serviceClient.from("quotation_versions").select("status, version_number").eq("id", stored.version_id).single();
+        if (error) throw error;
+        await assertReplayable(concurrent, checkFreightOffer);
+      } catch (error) { return await refuseFreight(error, { version_id: stored.version_id }); }
     }
     const savedSnapshot = stored.snapshot as VersionSnapshot;
 
