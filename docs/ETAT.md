@@ -4,9 +4,9 @@ Décrit le présent. Le remplacer à chaque changement, sans l'allonger. Chaque
 information porte sa date de vérification ; la revérifier avant de s'y fier.
 
 ## Réalisé, publié, déployé
-- **Dernière publication Git :** fret export (achat et vente séparés, B1 à B6), 02/01, par le commit qui
-  contient cette ligne. Contre-revue PASS. CI GitHub : résultat à consigner.
-  **Ni migré, ni déployé, ni en recette.**
+- **Dernière publication Git :** `bb01a8c`, fret export (achat et vente séparés, B1 à B6), 02/01,
+  suivie d'un commit documentaire. Contre-revue PASS, CI réussie (exécution 53314936375),
+  synchronisation Lovable constatée. **Ni migré, ni déployé, ni en recette.**
 - **Publication précédente :** `76ad1b0`, F10 à F13 (lot 2.2 bis, V5), 26/12.
   Contre-revue PASS, CI réussie (exécution 51946141793). **Non déployé.**
 - **Seul commit déployé :** `8d4b837` (T1 à T9), CI réussie (exécution
@@ -14,8 +14,8 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
 - **Dernier déploiement Cloud :** 24/12, 17:06-17:07 UTC, lot 2.2 bis depuis
   `8d4b837` : `price-service-lines`, `quotation-engine`, `run-pricing`,
   `run-scenario-pricing`, `simulate-fee-lines`. Cinq accusés sur cinq.
-- **Retour arrière, sous GO :** dans l'ordre inverse de publication. Fret export : `git revert` de ses commits,
-  push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. Pour F10 à F13, `git revert` de leur commit, push, CI
+- **Retour arrière, sous GO :** dans l'ordre inverse de publication. Fret export : `git revert` du
+  commit documentaire, puis `git revert bb01a8c`, push, CI verte ; rien à migrer ni à redéployer tant que l'intégration n'a pas eu lieu. Pour F10 à F13, `git revert` de leur commit, push, CI
   verte, rien à redéployer. Pour T1 à T9, `git revert 8d4b837` ensuite, push, CI verte,
   puis redéploiement de ces cinq fonctions.
 - **Limites :** sondes d'accès seulement (OPTIONS 200, POST sans compte 401) et
@@ -25,7 +25,7 @@ information porte sa date de vérification ; la revérifier avant de s'y fier.
   Verdict de la contre-revue : FAIL. 8 acceptés, 3 en échec (S06, S07, S11),
   1 bloqué (S05). Défauts F10 à F13, `docs/GARANTIES.md`.
   Non testés : « Nouvelle demande » et l'analyse Railway.
-- **Projet Lovable :** site non publié, constaté le 24/12.
+- **Projet Lovable :** site non publié, constaté le 02/01.
 
 ## GO actif
 - **Lot 2.2 : clos**, publié le 24/12.
@@ -58,6 +58,9 @@ Relevé dans la file CTO, la roadmap et le backlog, sans nouvelle vérification,
   reste réservé ; l'écran ne permet pas de saisir une destination par lot.
 - **Fret export :** qui peut autoriser une vente sous le coût (bloqué pour tous) ; qui
   établit la TVA du fret ; migration et déploiement (un GO chacun) ; offre pour deux conteneurs sur un dossier de trois (comparaison dans `run-pricing`) ; prix de vente par lot ; historique transmis à l'IA par `generate-response`.
+- **Deux brouillons Lovable ouverts, jamais fusionnés, constatés le 02/01 :** « préparation de la recette
+  1-N » (`36485fa`, 27/12, modifie `generate-response`) et « recette du candidat exact Codex »
+  (`6245025`). Absents de GitHub et de `work`. Les reprendre ou les rejeter ; ne pas les fusionner sans contre-revue.
 - **Dossiers de recette à traiter sous GO distinct :** 10 dossiers
   RECETTE-22BIS-V3, 9 calculs, 9 versions, 8 PDF, 1 scénario et son calcul,
   1 brouillon de demande partenaire. Aucun envoi.
